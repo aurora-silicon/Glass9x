@@ -1,0 +1,33 @@
+Glass9x G9R1 graphics lab for the J516c M3 Max
+
+Use only inside a disposable AuroraCsm guest with the matching extended
+G9R1 firmware. The clients write test markers to COM1. Do not copy these
+partial implementations over the system DLLs on an installed machine.
+
+Keep all five DLLs and ten EXEs together in C:\G9X. For the isolated
+system directory experiment, use tools/win9x/lab/graphics_disk.py with
+--system-lab on an offline lab image. It writes only a new test disk.
+Start these from Explorer in order, waiting for each program to exit.
+
+  G9XGFX.EXE  Coverage, GDI and temporary 1280x800x32 presentation
+  GLDEMO.EXE  Glass9x OpenGL calls
+  DXDEMO.EXE  Glass9x Direct3D 7 transformed and lit vertices
+  G9PIPE.EXE  Texture, depth, blend, blit and 24 rectangle fills
+  GLTEST.EXE  Standard OpenGL, WGL and GDI imports
+  DDTEST.EXE  DirectDraw 7 surfaces, fill, blit, Lock and COM
+  DXTEST.EXE  Direct3D 7 via DirectDrawCreateEx and surface readback
+  GLGAME.EXE  GL arrays, indices, attributes and raster state
+  DXGAME.EXE  DirectDraw, D3D7 transforms, lighting, clipping and readback
+  QUALITY.EXE Filter, mip, perspective, RGB565, adapter, retrace, fog,
+              late D16 attachment, atlas edges and a second lightmap
+              allocated for stage one and bound on stage zero
+
+Keep the serial capture private. From Glass9x, verify the entire run with
+
+  python3 -B tools/win9x/lab/graphics.py --require-lightmap --j516c-agx compare serial.bin > graphics.json
+
+Use gpu-only in place of compare for firmware without the CPU reference.
+Add --rounds 2 for two runs in a single guest-restart capture. The base
+overlay uses the CPU. The optional G15C firmware uses the M3 Max GPU.
+The desktop stays in VGA mode. These DLLs implement selected operations.
+A game that expects a complete DirectX or OpenGL runtime can fail to load.

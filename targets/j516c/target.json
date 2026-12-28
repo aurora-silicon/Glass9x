@@ -1,0 +1,11 @@
+{
+  "target": "j516c",
+  "soc": "t6031",
+  "board_id": 70,
+  "model": "Mac15,9",
+  "desktop": "j516c",
+  "graphics": "g15c",
+  "panel": "dcp-j516c",
+  "radio": "bcm4388-j516c",
+  "required_nodes": ["dcp", "dart-dcp", "dart-disp0", "gfx-asc", "sgx", "smc", "mtp"]
+}

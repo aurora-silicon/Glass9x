@@ -14,6 +14,16 @@ DLLS = ("advapi32.dll", "kernel32.dll", "user32.dll", "shell32.dll", "gdi32.dll"
         "comctl32.dll")
 
 
+CLIENT_APIS = {
+    "GLGAME.EXE": {"opengl32.dll": b"glDrawElements"},
+    "DXGAME.EXE": {"ddraw.dll": b"DirectDrawCreate"},
+    "QUALITY.EXE": {"opengl32.dll": b"glGetTexLevelParameteriv", "ddraw.dll": b"DirectDrawCreateEx"},
+    "GLTEST.EXE": {"opengl32.dll": b"glReadPixels", "gdi32.dll": b"SwapBuffers"},
+    "DDTEST.EXE": {"ddraw.dll": b"DirectDrawCreateEx"},
+    "DXTEST.EXE": {"ddraw.dll": b"DirectDrawCreateEx"},
+}
+
+
 def extract(source, names, out):
     # Each spanning set must be read starting at a CAB in the right set.
     missing = set(names)
@@ -32,7 +42,7 @@ def extract(source, names, out):
     raise ValueError("missing Setup files " + ", ".join(sorted(missing)))
 
 
-def check_source(source, out):
+def check_source(source, out, graphics=False):
     files = extract(source, (*DLLS, "netamd.inf"), out)
     os_build = version(files["kernel32.dll"].read_bytes())
     check(os_build in ("98", "98se", "me"), "expected Windows 98 or Me")
@@ -64,14 +74,30 @@ def check_source(source, out):
               "applications": {}, "total_imports": 0}
     for file, path in files.items():
         report["guest_inputs"][file] = fingerprint(path)
-    for app in FILES:
-        if not app.endswith(".EXE"):
-            continue
-        path = ROOT / "build" / app
+    apps = [ROOT / "build" / name for name in FILES if name.endswith(".EXE")]
+    if graphics:
+        directory = ROOT / "drivers" / "graphics" / "build"
+        from lab.graphics_disk import APPLICATIONS, LIBRARIES
+        for name in LIBRARIES:
+            path = directory / name
+            with pefile.PE(str(path), fast_load=True) as lib:
+                lib.parse_data_directories(directories=[0])
+                exports[name.lower()] = {s.name for s in lib.DIRECTORY_ENTRY_EXPORT.symbols if s.name}
+            apps.append(path)
+        apps.extend(directory / name for name in APPLICATIONS)
+    for path in apps:
+        app = path.name
         with pefile.PE(str(path), fast_load=True) as exe:
             exe.parse_data_directories(directories=[1])
             check(exe.FILE_HEADER.Machine == 0x14c and exe.OPTIONAL_HEADER.Magic == 0x10b,
                   "expected i386 PE32 " + app)
+            if graphics and app in CLIENT_APIS:
+                needed = CLIENT_APIS[app]
+                imports = {lib.dll.decode("ascii").lower(): {s.name for s in lib.imports}
+                           for lib in exe.DIRECTORY_ENTRY_IMPORT}
+                check(set(imports) <= set(DLLS) | set(needed), f"{app}: non-standard import")
+                for dll, symbol in needed.items():
+                    check(symbol in imports.get(dll, ()), f"{app}: missing {symbol!r}")
             count = 0
             for library in exe.DIRECTORY_ENTRY_IMPORT:
                 dll = library.dll.decode("ascii").lower()
@@ -85,8 +111,10 @@ def check_source(source, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--graphics", action="store_true",
+                        help="also verify the lab DLLs and demos, including their mutual imports")
     parser.add_argument("source", type=Path, help="WIN98 or WIN9X directory containing the Setup CABs")
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
-        print(json.dumps(check_source(args.source.resolve(), Path(tmp)), indent=2, sort_keys=True))
+        print(json.dumps(check_source(args.source.resolve(), Path(tmp), args.graphics), indent=2, sort_keys=True))

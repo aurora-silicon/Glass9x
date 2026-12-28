@@ -1,0 +1,11 @@
+Glass9x guest inventory | Windows 95 OSR2, Windows 98 SE and Windows Me
+
+TARGET.JSN records the intended board. This package does not identify
+physical controllers or enable any board-specific hardware. Only run it
+in an existing disposable Windows guest. Copy G9X to C:\ and run:
+
+  C:\G9X\G9XBUS.EXE > C:\G9X\PCI.TXT
+  C:\G9X\G9XUSB.EXE /probe /out:C:\G9X\USB.TXT
+
+Use fresh output names. Review the reports locally and strip identifiers
+before sharing. A controller in the guest can be a firmware interface.

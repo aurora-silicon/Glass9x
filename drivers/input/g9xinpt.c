@@ -13,6 +13,7 @@
  * - Read-only registry/INI inspection only; zero hardware I/O ports accessed.
  */
 
+#include <limits.h>
 #include <windows.h>
 
 #define APP_CLASS_NAME     "Glass9xWin95InputExercise"
@@ -36,7 +37,13 @@
 #define EXIT_CODE_ERROR    2u
 
 #define MAX_OUT_PATH       240u
-#define REPORT_CAP         2048u
+#define REPORT_CAP         3072u
+
+#define G9TP_ADDR          0x000FD040u
+#define G9TP_MAGIC         0x50543947u
+#define G9TP_SIZE          16u
+#define G9TP_VER           1u
+#define G9TP_ENABLE        1u
 
 #ifndef SM_CLEANBOOT
 #define SM_CLEANBOOT       67
@@ -46,6 +53,15 @@
 #endif
 #ifndef WM_MOUSEWHEEL
 #define WM_MOUSEWHEEL      0x020Au
+#endif
+#ifndef SPI_GETWHEELSCROLLLINES
+#define SPI_GETWHEELSCROLLLINES 0x0068u
+#endif
+#ifndef SPI_GETMOUSESPEED
+#define SPI_GETMOUSESPEED  0x0070u
+#endif
+#ifndef WHEEL_PAGESCROLL
+#define WHEEL_PAGESCROLL   0xFFFFFFFFu
 #endif
 
 #define DN_STARTED         0x00000008u
@@ -87,6 +103,14 @@ typedef struct {
     int         mouse_buttons;
     int         mouse_swap;
     int         mouse_wheel_present;
+    int         mouse_spi_ok;
+    int         mouse_thresh1;
+    int         mouse_thresh2;
+    int         mouse_accel;
+    int         mouse_speed_98;
+    int         wheel_scroll_lines;
+    const char *g9tp_state;
+    int         g9xscrl_running;
 
     /* Sanitized SYSTEM.INI driver binding classification */
     const char *ini_kbd_drv;
@@ -905,6 +929,46 @@ ProbeDrivers(AppState *st)
     st->mouse_swap = GetSystemMetrics(SM_SWAPBUTTON) ? 1 : 0;
     st->mouse_wheel_present = GetSystemMetrics(SM_MOUSEWHEELPRESENT) ? 1 : 0;
 
+    {
+        int mparams[3] = { 0, 0, 0 };
+        st->mouse_spi_ok = SystemParametersInfoA(SPI_GETMOUSE, 0u, mparams, 0u) ? 1 : 0;
+        st->mouse_thresh1 = st->mouse_spi_ok ? mparams[0] : -1;
+        st->mouse_thresh2 = st->mouse_spi_ok ? mparams[1] : -1;
+        st->mouse_accel = st->mouse_spi_ok ? mparams[2] : -1;
+        st->mouse_speed_98 = -1;
+        st->wheel_scroll_lines = -1;
+        if (st->is_98_or_me) {
+            UINT sp98 = 0u;
+            UINT wl = 0u;
+            if (SystemParametersInfoA(SPI_GETMOUSESPEED, 0u, &sp98, 0u) &&
+                sp98 >= 1u && sp98 <= 20u) {
+                st->mouse_speed_98 = (int)sp98;
+            }
+            if (SystemParametersInfoA(SPI_GETWHEELSCROLLLINES, 0u, &wl, 0u)) {
+                if (wl == WHEEL_PAGESCROLL) {
+                    st->wheel_scroll_lines = -2;
+                } else if (wl <= 100u) {
+                    st->wheel_scroll_lines = (int)wl;
+                }
+            }
+        }
+    }
+
+    st->g9tp_state = "ABSENT";
+    if (!IsBadReadPtr((const void *)(UINT_PTR)G9TP_ADDR, (UINT_PTR)G9TP_SIZE)) {
+        const volatile BYTE *tp = (const volatile BYTE *)(UINT_PTR)G9TP_ADDR;
+        DWORD magic = (DWORD)tp[0] | ((DWORD)tp[1] << 8) |
+                      ((DWORD)tp[2] << 16) | ((DWORD)tp[3] << 24);
+        DWORD rsv = (DWORD)tp[12] | ((DWORD)tp[13] << 8) |
+                    ((DWORD)tp[14] << 16) | ((DWORD)tp[15] << 24);
+        if (magic == G9TP_MAGIC && tp[4] == G9TP_VER &&
+            tp[5] == G9TP_SIZE && rsv == 0u) {
+            WORD flags = (WORD)((unsigned int)tp[6] | ((unsigned int)tp[7] << 8));
+            st->g9tp_state = ((flags & G9TP_ENABLE) != 0u) ? "FALLBACK_ON" : "FALLBACK_OFF";
+        }
+    }
+    st->g9xscrl_running = FindWindowA("Glass9xTrackpadScroll", NULL) ? 1 : 0;
+
     ProbeLiveInputPnp(st);
 
     ZeroBytes(ini_val, (DWORD)sizeof(ini_val));
@@ -987,6 +1051,17 @@ WriteArtifact(AppState *st)
     BufPutKVI32(&sb, "MOUSE_BUTTONS", st->mouse_buttons);
     BufPutKVI32(&sb, "MOUSE_SWAP", st->mouse_swap);
     BufPutKVI32(&sb, "MOUSE_WHEEL_PRESENT", st->mouse_wheel_present);
+    BufPutKVI32(&sb, "MOUSE_THRESH1", st->mouse_thresh1);
+    BufPutKVI32(&sb, "MOUSE_THRESH2", st->mouse_thresh2);
+    BufPutKVI32(&sb, "MOUSE_ACCEL", st->mouse_accel);
+    BufPutKVI32(&sb, "MOUSE_SPEED_98", st->mouse_speed_98);
+    if (st->wheel_scroll_lines == -2) {
+        BufPutKVStr(&sb, "WHEEL_SCROLL_LINES", "PAGE");
+    } else {
+        BufPutKVI32(&sb, "WHEEL_SCROLL_LINES", st->wheel_scroll_lines);
+    }
+    BufPutKVStr(&sb, "G9TP_STATE", st->g9tp_state ? st->g9tp_state : "ABSENT");
+    BufPutKVI32(&sb, "G9XSCRL_RUNNING", st->g9xscrl_running);
 
     BufPutKVStr(&sb, "INI_KBD_DRV", st->ini_kbd_drv ? st->ini_kbd_drv : "UNKNOWN");
     BufPutKVStr(&sb, "INI_KBD_VXD", st->ini_kbd_vxd ? st->ini_kbd_vxd : "UNKNOWN");

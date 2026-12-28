@@ -2,6 +2,11 @@
 
 Glass9x owns 95, both editions of 98 and Me. The first test machine is the M3 Max MacBook Pro (Mac15,9). The ARM64 firmware operates the Apple controllers. These x86 tools use the services that firmware presents to Windows. See the [verification record](../../docs/j516c-win9x.md) for the limits of the evidence.
 
+The [device guide](../../docs/devices.md) covers board selection and the
+inventory-only package for additional machines. The regular and graphics
+ZIPs include a checksummed `TARGET.JSN`. Keep the matching staging receipt
+with each private image. Retain the original disk until verification finishes.
+
 ## Build and check the local media
 
 Use Make, NASM, i686 MinGW-w64, Python 3.10+, mtools and 7-Zip. The optional media check uses the Python pefile package. Keep images and reports outside Git. Run commands from the repository root.

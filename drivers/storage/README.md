@@ -16,6 +16,14 @@ Only when booting the 1008 MiB HDD with 32 logical heads and 63 sectors per trac
 
 Use the [installed replay](../../tools/win9x/README.md#installed-desktop-and-ide-replay) to check the driver state and data together. The 98 SE and Me tests used PIO. They do not qualify DMA or internal NVMe.
 
+## Two-boot persistent scratch verification and positive DMA checks
+
+For opt-in multi-boot persistence and IDE robustness testing beyond the default single-boot 8 MiB `REPLAY.BIN` check, see the [lab persistence guide](../../tools/win9x/lab/README.md).
+
+- Enabling requires an explicit fail-closed marker file at `C:\G9X\PERSIST.MRK` (`GLASS9X-DISPOSABLE-PERSIST-V1\r\nSIZE_MIB=32\r\n`) on a **disposable** scratch disk copy.
+- `VERIFY.EXE` uses only ordinary Win32 file I/O with `CREATE_NEW` so existing unrelated files are never replaced, writes and verifies an additional 32 MiB deterministic file (`C:\G9X\PERSIST.BIN`, SHA-256 `e412e1e2abba38e72ddfcefe3151e707d28429c934b12777a79873a088ab0070`) across Boot 1 and Boot 2 while keeping Boot 1's probe logs intact, and preserves the default 8 MiB `REPLAY.BIN` behavior when the marker is absent.
+- `VERIFY.EXE` positively reports `PNP_ESDI_DMA_ENABLED=0` vs `PNP_ESDI_DMA_ENABLED=1` over serial (`[DISKTEST] DMA=0 yes`/`[DISKTEST] DMA=1 no` vs `[DISKTEST] DMA=0 no`/`[DISKTEST] DMA=1 yes`) alongside `IOS_NOIDE_FLAG=CLEAR` and `PNP_IDE_PORTDRV=ESDI_506`, and never forces DMA on physical hardware. `VERIFY.EXE` remains excluded from the guest release package.
+
 ## Windows 98 FE, 98 SE and Me version limitations
 
 - The volatile firmware and staging tool require 504 MiB FAT16 on 95 and 1008 MiB FAT16 on 98 or Me. The BIOS uses logical CHS, while the ATA device reports 16 heads. Use the DOS comparison before testing protected-mode I/O.

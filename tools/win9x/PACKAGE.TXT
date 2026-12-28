@@ -23,3 +23,7 @@ G9XPCI.COM, G9XIDE.COM and G9XAPM.COM are real-mode DOS diagnostics.
 Run them from an external DOS boot disk for Me. The other EXE probes
 are Windows tools. Use new report names for each diagnostic run.
 No Microsoft files, radio assets, passwords or license data are included.
+
+G9XUSB.EXE /probe /out:C:\G9X\USB.TXT records which USB controllers,
+hubs and class devices started. /monitor watches for device changes.
+The built-in keyboard and trackpad use the separate PS/2 bridge.

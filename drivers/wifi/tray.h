@@ -10,6 +10,7 @@ int wifi_bars(int dbm);
 void wifi_draw_bars(HDC dc, int left, int bottom, int level, COLORREF color);
 void tray_start(HWND window);
 void tray_update(int level, int dbm);
+void tray_update_state(int level, int dbm, const char *state_tip);
 void tray_stop(void);
 int tray_available(void);
 int tray_message(HWND window, UINT message, LPARAM event);
