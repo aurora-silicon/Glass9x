@@ -155,6 +155,21 @@ When AuroraCsm exposes the 32-byte `G9SM` telemetry block at linear `0x000FD000`
 - `BatteryFlag` charging bit `0x08` (when `!= 0xFF` and `no_battery` bit `0x80` is clear) vs `G9SM.charging` (validity bit `0x0004`)
 - If `G9SM` reports a valid battery and Win32 overlaps only on AC (both `pct` and `chg` unavailable without `no_battery`), reports `partial` rather than `match`.
 
+At full charge, Windows 98 SE (4.10.2222) and Me (4.90.3000) can report
+`HIGH` alone even when the APM BIOS supplies `HIGH | CHARGING`. The probe
+records `near (ac=match pct_diff=0 chg=full)` only on those builds, when
+both sources report AC and exactly 100%, the Windows flags are exactly
+`0x01`, and the SMC reports a valid charging bit of 1. The report keeps
+both raw readings. The ordinary charging comparison still applies at 99%,
+on 95 and 98 FE, and when the OS version is unknown.
+
+To reproduce, boot a disposable guest with advancing `G9SM` samples set to
+100% on AC with charging enabled. Run `G9XAPM.EXE /labcheck` and inspect
+`C:\G9X\APMTEST.TXT`. Expect `match` with flags `0x09` on 95 OSR 2.5 and
+`near` with flags `0x01` on the two builds above. Repeat at 99% charging
+and 100% idle. Both should match. A missing battery, conflicting AC state
+or stale sequence must still fail the cross-check.
+
 `G9SM` absence or instability is reported transparently (`g9sm: unavailable(...)`, `xcheck=na`) and does not mask or fail the Win32 `GetSystemPowerStatus` result.
 
 ## Qualification limits
