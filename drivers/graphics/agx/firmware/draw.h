@@ -1,0 +1,23 @@
+/* Both buffers live in CPU-only reserved RAM. An optional CPU comparison
+ * can veto readback, but it can never supply a displayed pixel. */
+extern unsigned g9_hw_adapter(void);
+#define G9_ADAPTER_ID() g9_hw_adapter()
+extern void *g9_hw_planes(unsigned size);
+#define G9_STORAGE() ((G9Storage *)g9_hw_planes(sizeof(G9Storage)))
+extern int g9_hw_draw(const unsigned *v, unsigned w, unsigned h,
+                      unsigned *pixels, unsigned *depth, const unsigned *image,
+                      const unsigned *reference, const unsigned *reference_z);
+static int G9Raster(G9Surface *s)
+{
+    const unsigned *expected=0, *expected_z=0;
+#ifdef G9_VERIFY_PIXELS
+    extern void *g9_hw_reference(unsigned size);
+    G9Check *reference = g9_hw_reference(sizeof(*reference));
+    if (!reference || !G9CompareInput(reference,s)) return 0;
+    expected = reference->frame.pixels;
+    expected_z = reference->planes.depth;
+#endif
+    return g9_hw_draw(s->pending,s->width,s->height,s->pixels,s->planes->depth,
+                      s->pending[9]==G9_COPY_RECT ? s->planes->upload : s->planes->texture,
+                      expected, expected_z);
+}

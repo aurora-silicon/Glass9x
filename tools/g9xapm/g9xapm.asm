@@ -1,9 +1,11 @@
 ; Glass9x DOS APM BIOS Acceptance Probe (G9XAPM.COM)
-; Read-only 16-bit DOS probe for INT 15h AX=5300h (APM installation check)
-; and AX=530Ah BX=0001h (Get Power Status, all devices).
+; Read-only 16-bit DOS probe for INT 15h AX=5300h (APM installation check),
+; AX=530Ah BX=0001h (Get Power Status, all devices), and AX=5310h BX=0000h
+; (APM 1.2 Get Capabilities, non-fatal, when APM >= 1.2).
 ; Negotiates a real-mode APM connection (5301h, plus 530Eh when APM >= 1.1)
 ; ONLY if 530Ah fails with AH=03h (interface not connected), and disconnects
 ; (5304h) ONLY if this tool opened the connection.
+; Never calls 530Bh (Get PM Event) so pending events are not stolen from VPOWERD.
 ; Performs all INT 15h calls (including disconnect) before printing stdout.
 ; Performs no power actions.
 
@@ -43,7 +45,7 @@ start:
     je .need_conn
     mov byte [st_530a_state], 2    ; 2 = err
     mov [st_530a_err], ah
-    jmp .probe_done
+    jmp .maybe_5310
 
 .e5300_fail:
     mov byte [st_5300_cf], 1
@@ -91,11 +93,11 @@ start:
     mov [st_530a_bx], bx
     mov [st_530a_cx], cx
     mov [st_530a_dx], dx
-    jmp .maybe_disc
+    jmp .maybe_5310
 .retry_530a_fail:
     mov byte [st_530a_state], 2    ; 2 = err
     mov [st_530a_err], ah
-    jmp .maybe_disc
+    jmp .maybe_5310
 
 .conn_fail:
     mov [st_conn_err], ah
@@ -109,17 +111,34 @@ start:
     cmp ah, 07h                    ; 32-bit PM already connected
     je .conn_existing
     mov byte [st_conn_state], 4    ; 4 = failed
-    jmp .probe_done
+    jmp .maybe_5310
 .conn_existing:
     mov byte [st_conn_state], 3    ; 3 = existing (do NOT disconnect)
-    jmp .probe_done
+    jmp .maybe_5310
 
 .s530a_ok:
     mov byte [st_530a_state], 1    ; 1 = ok
     mov [st_530a_bx], bx
     mov [st_530a_cx], cx
     mov [st_530a_dx], dx
-    jmp .probe_done
+
+.maybe_5310:
+    ; Non-fatal APM 1.2 Get Capabilities (5310h BX=0000h) to observe standby/suspend flags.
+    cmp word [st_5300_ver], 0102h
+    jb .maybe_disc
+    mov ax, 5310h
+    xor bx, bx
+    xor cx, cx
+    xor dx, dx
+    call call_int15
+    jc .e5310_fail
+    mov byte [st_5310_state], 1    ; 1 = ok
+    mov [st_5310_batt], bl
+    mov [st_5310_caps], cx
+    jmp .maybe_disc
+.e5310_fail:
+    mov byte [st_5310_state], 2    ; 2 = err
+    mov [st_5310_err], ah
 
 .maybe_disc:
     ; Disconnect ONLY if st_conn_state == 2 (we opened the connection).
@@ -289,13 +308,13 @@ start:
     xor ah, ah
     call print_u16
     call put_crlf
-    jmp .p_disc
+    jmp .p_5310
 
 .p530a_skip:
     mov si, s_skipped
     call puts
     call put_crlf
-    jmp .p_disc
+    jmp .p_5310
 
 .p530a_ok:
     mov si, s_ok_bx1_att
@@ -334,6 +353,41 @@ start:
     call puts
     mov ax, [st_530a_dx]           ; DX = remaining life
     call print_life
+    call put_crlf
+
+    ; --- apm_5310 line (APM 1.2 capabilities, informational) ---
+.p_5310:
+    mov si, s_5310
+    call puts
+    mov al, [st_5310_state]
+    cmp al, 0
+    je .p5310_skip
+    cmp al, 1
+    je .p5310_ok
+
+    mov si, s_err_eq
+    call puts
+    mov al, [st_5310_err]
+    call print_apm_err
+    call put_crlf
+    jmp .p_disc
+
+.p5310_skip:
+    mov si, s_skipped
+    call puts
+    call put_crlf
+    jmp .p_disc
+
+.p5310_ok:
+    mov si, s_ok_batt_eq
+    call puts
+    mov al, [st_5310_batt]
+    xor ah, ah
+    call print_u16
+    mov si, s_caps_eq
+    call puts
+    mov ax, [st_5310_caps]
+    call print_5310_caps
     call put_crlf
 
     ; --- apm_disc line ---
@@ -816,6 +870,76 @@ print_life:
     pop ax
     ret
 
+; print_5310_caps: AX = CX capabilities from 5310h
+print_5310_caps:
+    push ax
+    push bx
+    push dx
+    push si
+    mov bx, ax
+    call print_hex16
+    mov al, '('
+    call putc
+    test bx, bx
+    jnz .has_bits
+    mov si, s_none
+    call puts
+    jmp .close
+.has_bits:
+    xor dl, dl
+    test bx, 0001h
+    jz .c1
+    mov si, s_c_gstandby
+    call print_pipe_tok
+.c1:
+    test bx, 0002h
+    jz .c2
+    mov si, s_c_gsuspend
+    call print_pipe_tok
+.c2:
+    test bx, 0004h
+    jz .c3
+    mov si, s_c_tstandby
+    call print_pipe_tok
+.c3:
+    test bx, 0008h
+    jz .c4
+    mov si, s_c_tsuspend
+    call print_pipe_tok
+.c4:
+    test bx, 0010h
+    jz .c5
+    mov si, s_c_rstandby
+    call print_pipe_tok
+.c5:
+    test bx, 0020h
+    jz .c6
+    mov si, s_c_rsuspend
+    call print_pipe_tok
+.c6:
+    test bx, 0040h
+    jz .c7
+    mov si, s_c_pstandby
+    call print_pipe_tok
+.c7:
+    test bx, 0080h
+    jz .c8
+    mov si, s_c_psuspend
+    call print_pipe_tok
+.c8:
+    test bx, 0FF00h
+    jz .close
+    mov si, s_rsv
+    call print_pipe_tok
+.close:
+    mov al, ')'
+    call putc
+    pop si
+    pop dx
+    pop bx
+    pop ax
+    ret
+
 ; print_apm_err: AL = APM error code -> "0xXX(name)"
 print_apm_err:
     push ax
@@ -847,6 +971,10 @@ print_apm_err:
     je .e0b
     cmp bl, 0Ch
     je .e0c
+    cmp bl, 60h
+    je .e60
+    cmp bl, 80h
+    je .e80
     cmp bl, 86h
     je .e86
     mov si, s_err_other
@@ -883,6 +1011,12 @@ print_apm_err:
     jmp .emit
 .e0c:
     mov si, s_e_unsupp
+    jmp .emit
+.e60:
+    mov si, s_e_unable
+    jmp .emit
+.e80:
+    mov si, s_e_noevt
     jmp .emit
 .e86:
     mov si, s_e_notpres
@@ -1062,6 +1196,11 @@ st_530a_bx      dw 0
 st_530a_cx      dw 0
 st_530a_dx      dw 0
 
+st_5310_state   db 0
+st_5310_err     db 0
+st_5310_batt    db 0
+st_5310_caps    dw 0
+
 st_disc_state   db 0
 st_disc_err     db 0
 
@@ -1099,6 +1238,10 @@ s_sp_pct        db ' pct=',0
 s_ind_bflag     db '  bflag=',0
 s_sp_life       db ' life=',0
 
+s_5310          db 'apm_5310: ',0
+s_ok_batt_eq    db 'ok batt=',0
+s_caps_eq       db ' caps=',0
+
 s_disc          db 'apm_disc: ',0
 s_disc_ok       db 'ok(5304=ok)',0
 
@@ -1134,6 +1277,15 @@ s_charging      db 'charging',0
 s_not_present   db 'not_present',0
 s_no_battery    db 'no_battery',0
 
+s_c_gstandby    db 'gstandby',0
+s_c_gsuspend    db 'gsuspend',0
+s_c_tstandby    db 'tstandby',0
+s_c_tsuspend    db 'tsuspend',0
+s_c_rstandby    db 'rstandby',0
+s_c_rsuspend    db 'rsuspend',0
+s_c_pstandby    db 'pstandby',0
+s_c_psuspend    db 'psuspend',0
+
 s_e_pmdis       db 'pm_disabled',0
 s_e_rmconn      db 'rm_connected',0
 s_e_notconn     db 'not_connected',0
@@ -1145,5 +1297,7 @@ s_e_baddev      db 'bad_dev',0
 s_e_badparam    db 'bad_param',0
 s_e_noteng      db 'not_engaged',0
 s_e_unsupp      db 'unsupported',0
+s_e_unable      db 'unable_state',0
+s_e_noevt       db 'no_events',0
 s_e_notpres     db 'not_present',0
 s_err_other     db 'err',0

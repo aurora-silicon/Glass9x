@@ -1,25 +1,18 @@
 /*
- * Native Windows 95 (i486, no-CRT) Win32 Wi-Fi Network Picker UI.
- * Uses the AuroraCsm G9WB transport via bridge.c.
+ * Native Windows 95/98 SE/Me (i486, no-CRT) Win32 Wi-Fi Network Picker UI.
+ * Uses the AuroraCsm G9WB transport via bridge.c and state machine in wifi_logic.c.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "bridge.h"
 #include "tray.h"
-
-/* Bridge operations */
-#define OP_NONE       0
-#define OP_SCAN       4
-#define OP_JOIN       5
-#define OP_STATUS     6
-#define OP_DISCONNECT 7
+#include "wifi_logic.h"
 
 /* Timers */
 #define TIMER_POLL        1
-#define TIMER_STATUS      2
+#define TIMER_TICK        2
 #define POLL_INTERVAL_MS  100u
-#define STATUS_FAST_MS    3000u
-#define STATUS_IDLE_MS    5000u
+#define TICK_INTERVAL_MS  1000u
 
 /* Child control IDs */
 #define IDC_STATUS         101
@@ -36,20 +29,7 @@
 #define IDC_BTN_DISCONNECT 112
 #define IDC_BTN_CLOSE      113
 
-/* Security types */
-#define SEC_UNSUPPORTED 0
-#define SEC_WPA2        1
-#define SEC_OPEN        2
-#define SEC_WPA3        3
-#define SEC_OTHER       4
-
-/* Capacity & geometry */
-#define MAX_NETWORKS  512
-#define MAX_SSID_BUF  128
-#define MAX_SEC_BUF   20
-#define MAX_PASS_LEN  63
-#define MIN_PASS_LEN  8
-
+/* Layout geometry */
 #define COL_SEC_X     6
 #define COL_SEC_W     104
 #define COL_SIG_X     114
@@ -61,43 +41,22 @@
 #define MIN_WIN_W     480
 #define MIN_WIN_H     340
 
-typedef struct {
-    int row_index;
-    int sec;
-    int has_rssi;
-    int rssi_dbm;
-    char sec_text[MAX_SEC_BUF];
-    char ssid[MAX_SSID_BUF];
-} NetEntry;
-
-/* Static bridge I/O buffers (kept in .bss to keep stack frames tiny and avoid _chkstk) */
+/* Static bridge & controller state in .bss (keeps stack frames well under 4 KiB) */
 static char g_generation_buf[2048];
 static char g_status_buf[256];
 static char g_networks_buf[4096];
+static WifiController g_ctrl;
 
-/* Parsed scan state */
-static NetEntry g_nets[MAX_NETWORKS];
-static int g_net_count;
-static int g_scan_gen;
+/* UI-only interaction state */
 static int g_last_sel = -1;
-
-/* Bridge/async state */
-static int g_bridge_ready;
-static int g_active_op;
-static int g_queued_op;
-static int g_queued_row;
-static int g_queued_gen;
-static int g_queued_sec;
-static char g_queued_ssid[MAX_SSID_BUF];
-static int g_startup_scan_pending;
-static int g_fast_status_ticks;
+static int g_user_touched_sel;
 static int g_confirming_open;
 static int g_ignore_pass_change;
 static int g_custom_hint_active;
 
 /* Cached display text to prevent flicker */
-static char g_disp_status[300];
-static char g_disp_hint[300];
+static char g_disp_status[320];
+static char g_disp_hint[320];
 static char g_disp_list_label[96];
 
 /* UI handles */
@@ -134,13 +93,13 @@ static void set_window_text_cached(HWND hwnd, char *cache, int cache_cap, const 
 }
 
 static void set_status_text(const char *text) {
-    char prefixed[300];
+    char prefixed[320];
     if (!text) return;
     if (text[0] == 'S' && text[1] == 't' && text[2] == 'a' &&
         text[3] == 't' && text[4] == 'u' && text[5] == 's' && text[6] == ':') {
         lstrcpynA(prefixed, text, (int)sizeof(prefixed));
     } else {
-        char body[280];
+        char body[296];
         lstrcpynA(body, text, (int)sizeof(body));
         wsprintfA(prefixed, "Status: %s", body);
     }
@@ -168,14 +127,14 @@ static void enable_control_safe(HWND hwnd, int enable) {
 }
 
 static void clear_passphrase_edit(void) {
-    char scrub[MAX_PASS_LEN + 1];
+    char scrub[WIFI_MAX_PASS_LEN + 1];
     int len;
     int i;
     if (!g_hwnd_pass) return;
     len = GetWindowTextLengthA(g_hwnd_pass);
     g_ignore_pass_change = 1;
     if (len > 0) {
-        if (len > MAX_PASS_LEN) len = MAX_PASS_LEN;
+        if (len > WIFI_MAX_PASS_LEN) len = WIFI_MAX_PASS_LEN;
         for (i = 0; i < len; ++i) scrub[i] = ' ';
         scrub[len] = '\0';
         SetWindowTextA(g_hwnd_pass, scrub);
@@ -186,244 +145,10 @@ static void clear_passphrase_edit(void) {
     SendMessageA(g_hwnd_pass, EM_EMPTYUNDOBUFFER, 0, 0);
 }
 
-static void sanitize_status(const char *src, char *dst, int cap) {
-    int out = 0;
-    int prev_space = 1;
-    if (!dst || cap <= 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
-    while (*src && out < cap - 1) {
-        unsigned char c = (unsigned char)*src++;
-        if (c < 0x20u || c == 0x7Fu) {
-            if (!prev_space) {
-                dst[out++] = ' ';
-                prev_space = 1;
-            }
-        } else if (c > 0x7Eu) {
-            dst[out++] = '?';
-            prev_space = 0;
-        } else {
-            if (c == ' ') {
-                if (!prev_space) {
-                    dst[out++] = ' ';
-                    prev_space = 1;
-                }
-            } else {
-                dst[out++] = (char)c;
-                prev_space = 0;
-            }
-        }
-    }
-    while (out > 0 && dst[out - 1] == ' ') --out;
-    dst[out] = '\0';
-}
-
-static int parse_generation(const char *s) {
-    unsigned int val = 0;
-    int saw_digit = 0;
-    if (!s) return 0;
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
-    while (*s >= '0' && *s <= '9') {
-        unsigned int digit = (unsigned int)(*s - '0');
-        saw_digit = 1;
-        if (val > (2147483647u - digit) / 10u) return 0;
-        val = val * 10u + digit;
-        ++s;
-    }
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
-    if (!saw_digit || *s != '\0' || val == 0u) return 0;
-    return (int)val;
-}
-
-static int parse_signed_int_range(const char *start, const char *end, int *out_val) {
-    int neg = 0;
-    unsigned int val = 0;
-    int digits = 0;
-    const char *p = start;
-    while (p < end && (*p == ' ' || *p == '\t')) ++p;
-    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) --end;
-    if (p >= end) return 0;
-    if (*p == '-') {
-        neg = 1;
-        ++p;
-    } else if (*p == '+') {
-        ++p;
-    }
-    while (p < end) {
-        unsigned int d;
-        if (*p < '0' || *p > '9') return 0;
-        d = (unsigned int)(*p - '0');
-        if (digits >= 5) return 0;
-        val = val * 10u + d;
-        ++digits;
-        ++p;
-    }
-    if (digits == 0) return 0;
-    *out_val = neg ? -(int)val : (int)val;
-    return 1;
-}
-
-static int span_eq(const char *start, const char *end, const char *lit) {
-    int n = lstrlenA(lit);
-    int i;
-    if ((int)(end - start) != n) return 0;
-    for (i = 0; i < n; ++i) {
-        if (start[i] != lit[i]) return 0;
-    }
-    return 1;
-}
-
-/* G9WB status is "connected SECURITY -NNdBm SSID". Never search the
- * network name for a number or use the selected scan row as the link. */
-static void report_link(const char *s) {
-    const char *end;
-    int dbm;
-    if (lstrlenA(s) < 10 || !span_eq(s, s + 10, "connected ")) {
-        tray_update(WIFI_OFF, 0);
-        return;
-    }
-    s += 10;
-    end = s;
-    while (*end && *end != ' ') ++end;
-    if (*end && (span_eq(s, end, "WPA2") || span_eq(s, end, "OPEN"))) {
-        s = end + 1;
-        end = s;
-        while (*end && *end != ' ') ++end;
-        if (end - s >= 5 && span_eq(end - 3, end, "dBm") &&
-            parse_signed_int_range(s, end - 3, &dbm)) {
-            tray_update(wifi_bars(dbm), dbm);
-            return;
-        }
-    }
-    tray_update(WIFI_UNKNOWN, 0);
-}
-
-static int is_supported_sec(int sec) {
-    return (sec == SEC_WPA2 || sec == SEC_OPEN);
-}
-
-static void parse_networks_buffer(const char *buf) {
-    const char *p = buf;
-    int line_idx = 0;
-    g_net_count = 0;
-    if (!p) return;
-
-    while (*p != '\0') {
-        const char *line_start = p;
-        const char *line_end;
-        const char *tab1 = NULL;
-        const char *tab2 = NULL;
-        const char *q;
-
-        while (*p != '\0' && *p != '\n') ++p;
-        line_end = p;
-        if (*p == '\n') ++p;
-
-        while (line_end > line_start && line_end[-1] == '\r') --line_end;
-
-        if (line_start == line_end) {
-            if (*p == '\0') break;
-            ++line_idx;
-            continue;
-        }
-
-        if (g_net_count >= MAX_NETWORKS) break;
-
-        for (q = line_start; q < line_end; ++q) {
-            if (*q == '\t') {
-                if (!tab1) {
-                    tab1 = q;
-                } else if (!tab2) {
-                    tab2 = q;
-                    break;
-                }
-            }
-        }
-
-        {
-            NetEntry *e = &g_nets[g_net_count];
-            e->row_index = line_idx;
-            e->sec = SEC_UNSUPPORTED;
-            e->has_rssi = 0;
-            e->rssi_dbm = 0;
-            lstrcpynA(e->sec_text, "INVALID", MAX_SEC_BUF);
-            lstrcpynA(e->ssid, "(malformed row)", MAX_SSID_BUF);
-
-            if (tab1 && tab2) {
-                int out = 0;
-                const char *s_ptr;
-
-                if (span_eq(line_start, tab1, "WPA2")) {
-                    e->sec = SEC_WPA2;
-                    lstrcpynA(e->sec_text, "WPA2", MAX_SEC_BUF);
-                } else if (span_eq(line_start, tab1, "OPEN")) {
-                    e->sec = SEC_OPEN;
-                    lstrcpynA(e->sec_text, "OPEN", MAX_SEC_BUF);
-                } else if (span_eq(line_start, tab1, "WPA3")) {
-                    e->sec = SEC_WPA3;
-                    lstrcpynA(e->sec_text, "WPA3 (unsup)", MAX_SEC_BUF);
-                } else if (span_eq(line_start, tab1, "OTHER")) {
-                    e->sec = SEC_OTHER;
-                    lstrcpynA(e->sec_text, "OTHER (unsup)", MAX_SEC_BUF);
-                } else {
-                    e->sec = SEC_UNSUPPORTED;
-                    lstrcpynA(e->sec_text, "UNSUP", MAX_SEC_BUF);
-                }
-
-                e->has_rssi = parse_signed_int_range(tab1 + 1, tab2, &e->rssi_dbm)
-                              && wifi_bars(e->rssi_dbm) != WIFI_UNKNOWN;
-
-                for (s_ptr = tab2 + 1; s_ptr < line_end && out < MAX_SSID_BUF - 1; ++s_ptr) {
-                    unsigned char c = (unsigned char)*s_ptr;
-                    if (c >= 0x20u && c <= 0x7Eu) {
-                        e->ssid[out++] = (char)c;
-                    } else {
-                        e->ssid[out++] = '?';
-                    }
-                }
-                e->ssid[out] = '\0';
-                if (out == 0) {
-                    lstrcpynA(e->ssid, "(hidden/empty)", MAX_SSID_BUF);
-                    e->sec = SEC_UNSUPPORTED;
-                    lstrcpynA(e->sec_text, "UNSUP", MAX_SEC_BUF);
-                }
-            }
-            ++g_net_count;
-        }
-        ++line_idx;
-    }
-}
-
-static void start_status_timer(int fast_ticks) {
-    UINT interval;
-    if (!g_hwnd || !g_bridge_ready) return;
-    if (fast_ticks > g_fast_status_ticks) {
-        g_fast_status_ticks = fast_ticks;
-    }
-    interval = (g_fast_status_ticks > 0) ? STATUS_FAST_MS : STATUS_IDLE_MS;
-    SetTimer(g_hwnd, TIMER_STATUS, interval, NULL);
-}
-
 static void update_list_header(void) {
     char buf[96];
-    if (g_active_op == OP_SCAN || g_queued_op == OP_SCAN) {
-        lstrcpynA(buf, "Available Networks (Scanning...):", (int)sizeof(buf));
-    } else if (g_scan_gen > 0) {
-        wsprintfA(buf, "Available Networks (Scan #%d, %d found):", g_scan_gen, g_net_count);
-    } else {
-        lstrcpynA(buf, "Available Networks:", (int)sizeof(buf));
-    }
+    wifi_ctrl_format_list_header(&g_ctrl, buf, (int)sizeof(buf));
     set_window_text_cached(g_hwnd_list_label, g_disp_list_label, (int)sizeof(g_disp_list_label), buf);
-}
-
-static void format_rssi(const NetEntry *e, char *buf, int cap) {
-    if (e && e->has_rssi) {
-        wsprintfA(buf, "%d dBm", e->rssi_dbm);
-    } else {
-        lstrcpynA(buf, "--", cap);
-    }
 }
 
 static void update_controls_state(void) {
@@ -431,117 +156,77 @@ static void update_controls_state(void) {
     int sel = -1;
     int enable_pass = 0;
     int enable_join = 0;
-    char hint_buf[300];
-    char rssi_buf[24];
-    char short_ssid[68];
+    int pass_len = 0;
+    char hint_buf[WIFI_MAX_HINT_BUF];
 
-    user_busy = (g_active_op == OP_SCAN ||
-                 g_active_op == OP_JOIN ||
-                 g_active_op == OP_DISCONNECT ||
-                 g_queued_op != OP_NONE);
+    user_busy = wifi_ctrl_is_user_busy(&g_ctrl);
 
     if (g_hwnd_list) {
         sel = (int)SendMessageA(g_hwnd_list, LB_GETCURSEL, 0, 0);
     }
+    if (g_hwnd_pass) {
+        pass_len = GetWindowTextLengthA(g_hwnd_pass);
+    }
 
     enable_control_safe(g_hwnd_refresh, !user_busy);
-    enable_control_safe(g_hwnd_disconnect, g_bridge_ready && !user_busy);
-    enable_control_safe(g_hwnd_list, g_queued_op != OP_JOIN && g_active_op != OP_JOIN);
+    enable_control_safe(g_hwnd_disconnect, wifi_ctrl_can_disconnect(&g_ctrl));
+    enable_control_safe(g_hwnd_list,
+                        g_ctrl.queued_op != WIFI_OP_JOIN &&
+                        g_ctrl.active_op != WIFI_OP_JOIN);
 
-    hint_buf[0] = '\0';
-
-    if (!g_bridge_ready) {
-        lstrcpynA(hint_buf, "Wi-Fi unavailable. Click Refresh to retry.", (int)sizeof(hint_buf));
-    } else if (g_active_op == OP_JOIN || g_queued_op == OP_JOIN) {
-        lstrcpynA(hint_buf, "Submitting Wi-Fi join request...", (int)sizeof(hint_buf));
-    } else if (g_active_op == OP_DISCONNECT || g_queued_op == OP_DISCONNECT) {
-        lstrcpynA(hint_buf, "Sending disconnect request...", (int)sizeof(hint_buf));
-    } else if (g_scan_gen <= 0 || g_net_count == 0) {
-        if (g_active_op == OP_SCAN || g_queued_op == OP_SCAN) {
-            lstrcpynA(hint_buf, "Scanning nearby Wi-Fi networks...", (int)sizeof(hint_buf));
-        } else if (g_net_count == 0) {
-            lstrcpynA(hint_buf, "No Wi-Fi networks listed. Click Refresh to scan.", (int)sizeof(hint_buf));
-        } else {
-            lstrcpynA(hint_buf, "Invalid scan generation. Click Refresh to re-scan.", (int)sizeof(hint_buf));
-        }
-    } else if (sel < 0 || sel >= g_net_count) {
-        lstrcpynA(hint_buf, "Select a WPA2 or OPEN network from the list above.", (int)sizeof(hint_buf));
-    } else {
-        const NetEntry *e = &g_nets[sel];
-        lstrcpynA(short_ssid, e->ssid, (int)sizeof(short_ssid));
-        format_rssi(e, rssi_buf, (int)sizeof(rssi_buf));
-
-        if (e->sec == SEC_WPA2) {
-            int pass_len = GetWindowTextLengthA(g_hwnd_pass);
+    if (g_ctrl.bridge_ready && g_ctrl.scan_gen > 0 &&
+        sel >= 0 && sel < g_ctrl.net_count) {
+        const WifiNetEntry *e = &g_ctrl.nets[sel];
+        if (e->sec == WIFI_SEC_WPA2) {
             enable_pass = !user_busy;
-            enable_join = (!user_busy && pass_len >= MIN_PASS_LEN && pass_len <= MAX_PASS_LEN);
-            wsprintfA(hint_buf, "Selected: %s (WPA2, %s) - enter 8-63 printable ASCII passphrase.",
-                      short_ssid, rssi_buf);
-        } else if (e->sec == SEC_OPEN) {
+            enable_join = (!user_busy &&
+                           pass_len >= WIFI_MIN_PASS_LEN &&
+                           pass_len <= WIFI_MAX_PASS_LEN);
+        } else if (e->sec == WIFI_SEC_OPEN) {
             enable_pass = 0;
             enable_join = !user_busy;
-            wsprintfA(hint_buf, "Selected: %s (OPEN, %s) - unencrypted; confirmation required.",
-                      short_ssid, rssi_buf);
-        } else if (e->sec == SEC_WPA3) {
-            wsprintfA(hint_buf, "%s: WPA3 is not supported. Only WPA2 and OPEN networks can join.",
-                      short_ssid);
-        } else if (e->sec == SEC_OTHER) {
-            wsprintfA(hint_buf, "%s: Security mode OTHER is not supported. Only WPA2 and OPEN can join.",
-                      short_ssid);
-        } else {
-            lstrcpynA(hint_buf, "Selected entry is unsupported and cannot be joined.", (int)sizeof(hint_buf));
         }
     }
 
     enable_control_safe(g_hwnd_pass, enable_pass);
     enable_control_safe(g_hwnd_join, enable_join);
 
-    if (!g_custom_hint_active && hint_buf[0] != '\0') {
-        set_hint_text(hint_buf, 0);
+    if (!g_custom_hint_active) {
+        wifi_ctrl_format_hint(&g_ctrl, sel, pass_len, hint_buf, (int)sizeof(hint_buf));
+        if (hint_buf[0] != '\0') {
+            set_hint_text(hint_buf, 0);
+        }
     }
 }
 
-static void apply_network_list(int new_gen, const char *raw_networks) {
-    int old_sel = -1;
-    int had_old = 0;
-    int old_sec = SEC_UNSUPPORTED;
-    char old_ssid[MAX_SSID_BUF];
-    int new_sel = -1;
+static void sync_ui_from_ctrl(void) {
+    if (g_ctrl.clear_pass_requested) {
+        g_ctrl.clear_pass_requested = 0;
+        clear_passphrase_edit();
+    }
+    if (g_ctrl.status_text[0]) {
+        set_status_text(g_ctrl.status_text);
+    }
+    tray_update_state(wifi_ctrl_tray_level(&g_ctrl),
+                      g_ctrl.tray_dbm,
+                      wifi_ctrl_tray_tip(&g_ctrl));
+    update_list_header();
+    update_controls_state();
+}
+
+static void repopulate_network_list(int had_old, int old_sel, int old_sec,
+                                    const char *old_ssid) {
+    int new_sel;
     int i;
 
-    old_ssid[0] = '\0';
-    if (g_hwnd_list) {
-        old_sel = (int)SendMessageA(g_hwnd_list, LB_GETCURSEL, 0, 0);
-        if (old_sel >= 0 && old_sel < g_net_count) {
-            had_old = 1;
-            old_sec = g_nets[old_sel].sec;
-            lstrcpynA(old_ssid, g_nets[old_sel].ssid, MAX_SSID_BUF);
-        }
-    }
-
-    g_scan_gen = new_gen;
-    parse_networks_buffer(raw_networks);
-
-    if (had_old && g_net_count > 0) {
-        if (old_sel >= 0 && old_sel < g_net_count &&
-            g_nets[old_sel].sec == old_sec &&
-            lstrcmpA(g_nets[old_sel].ssid, old_ssid) == 0) {
-            new_sel = old_sel;
-        } else {
-            for (i = 0; i < g_net_count; ++i) {
-                if (g_nets[i].sec == old_sec && lstrcmpA(g_nets[i].ssid, old_ssid) == 0) {
-                    new_sel = i;
-                    break;
-                }
-            }
-        }
-    }
+    new_sel = wifi_ctrl_recommend_selection(&g_ctrl, had_old, old_sel,
+                                            old_sec, old_ssid, g_user_touched_sel);
 
     if (g_hwnd_list) {
         SendMessageA(g_hwnd_list, WM_SETREDRAW, FALSE, 0);
         SendMessageA(g_hwnd_list, LB_RESETCONTENT, 0, 0);
-        for (i = 0; i < g_net_count; ++i) {
-            SendMessageA(g_hwnd_list, LB_ADDSTRING, 0, (LPARAM)g_nets[i].ssid);
+        for (i = 0; i < g_ctrl.net_count; ++i) {
+            SendMessageA(g_hwnd_list, LB_ADDSTRING, 0, (LPARAM)g_ctrl.nets[i].ssid);
         }
         if (new_sel >= 0) {
             SendMessageA(g_hwnd_list, LB_SETCURSEL, (WPARAM)new_sel, 0);
@@ -557,249 +242,164 @@ static void apply_network_list(int new_gen, const char *raw_networks) {
     g_custom_hint_active = 0;
 }
 
-static int start_bridge_op(int op, int x, int y, const char *text) {
-    if (!g_bridge_ready || g_active_op != OP_NONE) return 0;
-    if (!bridge_send(op, x, y, text)) return 0;
-    g_active_op = op;
-    SetTimer(g_hwnd, TIMER_POLL, POLL_INTERVAL_MS, NULL);
-    return 1;
-}
-
-static int validate_and_send_wpa2_join(int row_index, int gen) {
-    char pass[MAX_PASS_LEN + 4];
+static int validate_passphrase_edit(char *out_buf, int out_cap) {
     int len;
     int got;
     int i;
-    int sent;
 
-    secure_zero(pass, sizeof(pass));
+    if (!g_hwnd_pass || !out_buf || out_cap < WIFI_MAX_PASS_LEN + 2) return 0;
+    secure_zero(out_buf, (unsigned)out_cap);
+
     len = GetWindowTextLengthA(g_hwnd_pass);
-    if (len < MIN_PASS_LEN || len > MAX_PASS_LEN) {
+    if (len < WIFI_MIN_PASS_LEN || len > WIFI_MAX_PASS_LEN) {
         set_hint_text("WPA2 passphrase must be 8 to 63 printable ASCII characters.", 1);
         SetFocus(g_hwnd_pass);
         return 0;
     }
 
-    got = GetWindowTextA(g_hwnd_pass, pass, MAX_PASS_LEN + 2);
-    if (got != len || got < MIN_PASS_LEN || got > MAX_PASS_LEN) {
-        secure_zero(pass, sizeof(pass));
+    got = GetWindowTextA(g_hwnd_pass, out_buf, WIFI_MAX_PASS_LEN + 2);
+    if (got != len || got < WIFI_MIN_PASS_LEN || got > WIFI_MAX_PASS_LEN) {
+        secure_zero(out_buf, (unsigned)out_cap);
         set_hint_text("WPA2 passphrase must be 8 to 63 printable ASCII characters.", 1);
         SetFocus(g_hwnd_pass);
         return 0;
     }
 
     for (i = 0; i < got; ++i) {
-        unsigned char c = (unsigned char)pass[i];
+        unsigned char c = (unsigned char)out_buf[i];
         if (c < 0x20u || c > 0x7Eu) {
-            secure_zero(pass, sizeof(pass));
+            secure_zero(out_buf, (unsigned)out_cap);
             set_hint_text("Passphrase must contain printable ASCII only (characters 0x20-0x7E).", 1);
             SetFocus(g_hwnd_pass);
             return 0;
         }
     }
-
-    sent = start_bridge_op(OP_JOIN, row_index, gen, pass);
-    secure_zero(pass, sizeof(pass));
-    clear_passphrase_edit();
-
-    if (!sent) {
-        set_status_text("Failed to send join request to Wi-Fi bridge.");
-        return 0;
-    }
-
-    g_custom_hint_active = 0;
-    set_status_text("Sending WPA2 join request...");
-    start_status_timer(20);
     return 1;
 }
 
-static int row_still_matches(int row_index, int expected_sec, const char *expected_ssid) {
-    int i;
-    for (i = 0; i < g_net_count; ++i) {
-        if (g_nets[i].row_index == row_index) {
-            return (g_nets[i].sec == expected_sec &&
-                    lstrcmpA(g_nets[i].ssid, expected_ssid) == 0);
+static void execute_action(const WifiAction *act, DWORD now_ms) {
+    WifiAction next;
+    int sent;
+
+    if (!act || act->kind == WIFI_ACT_NONE) return;
+
+    if (act->kind == WIFI_ACT_REOPEN_AND_STATUS) {
+        int ok = bridge_open();
+        wifi_ctrl_on_reopen_result(&g_ctrl, ok, now_ms, &next);
+        if (next.kind == WIFI_ACT_SEND_OP) {
+            sent = bridge_send(next.op, next.x, next.y, "");
+            wifi_ctrl_on_send_result(&g_ctrl, &next, sent, now_ms);
+            if (sent) {
+                SetTimer(g_hwnd, TIMER_POLL, POLL_INTERVAL_MS, NULL);
+            }
         }
+        return;
     }
-    return 0;
-}
 
-static void clear_queued_op(void) {
-    g_queued_op = OP_NONE;
-    g_queued_row = -1;
-    g_queued_gen = 0;
-    g_queued_sec = SEC_UNSUPPORTED;
-    g_queued_ssid[0] = '\0';
-}
-
-static void dispatch_queued_op(void) {
-    int op = g_queued_op;
-    int row = g_queued_row;
-    int gen = g_queued_gen;
-    int sec = g_queued_sec;
-    char ssid_copy[MAX_SSID_BUF];
-
-    lstrcpynA(ssid_copy, g_queued_ssid, MAX_SSID_BUF);
-    clear_queued_op();
-
-    if (!g_bridge_ready || op == OP_NONE) return;
-
-    if (op == OP_SCAN) {
-        if (!start_bridge_op(OP_SCAN, 0, 0, "")) {
-            set_status_text("Failed to start Wi-Fi scan.");
+    if (act->kind == WIFI_ACT_SEND_OP) {
+        sent = bridge_send(act->op, act->x, act->y, "");
+        wifi_ctrl_on_send_result(&g_ctrl, act, sent, now_ms);
+        if (sent) {
+            SetTimer(g_hwnd, TIMER_POLL, POLL_INTERVAL_MS, NULL);
         }
-    } else if (op == OP_DISCONNECT) {
-        if (start_bridge_op(OP_DISCONNECT, 0, 0, "")) {
-            set_status_text("Disconnecting from Wi-Fi...");
-            start_status_timer(6);
-        } else {
-            set_status_text("Failed to send disconnect request.");
-        }
-    } else if (op == OP_JOIN) {
-        if (gen <= 0 || gen != g_scan_gen || !row_still_matches(row, sec, ssid_copy)) {
-            clear_passphrase_edit();
-            set_status_text("Network list changed before join; please re-select and try again.");
+        return;
+    }
+
+    if (act->kind == WIFI_ACT_SEND_WPA2_JOIN) {
+        char pass[WIFI_MAX_PASS_LEN + 4];
+        if (!validate_passphrase_edit(pass, (int)sizeof(pass))) {
             return;
         }
-        if (sec == SEC_WPA2) {
-            validate_and_send_wpa2_join(row, gen);
-        } else if (sec == SEC_OPEN) {
-            clear_passphrase_edit();
-            if (start_bridge_op(OP_JOIN, row, gen, "")) {
-                set_status_text("Sending open network join request...");
-                start_status_timer(20);
-            } else {
-                set_status_text("Failed to send open network join request.");
-            }
+        sent = bridge_send(WIFI_OP_JOIN, act->x, act->y, pass);
+        secure_zero(pass, sizeof(pass));
+        clear_passphrase_edit();
+        wifi_ctrl_on_send_result(&g_ctrl, act, sent, now_ms);
+        if (sent) {
+            g_custom_hint_active = 0;
+            SetTimer(g_hwnd, TIMER_POLL, POLL_INTERVAL_MS, NULL);
         }
     }
 }
 
 static void on_refresh_clicked(void) {
+    WifiAction act;
+    DWORD now_ms = GetTickCount();
+    int reopen_ok = 0;
+
     g_custom_hint_active = 0;
+    g_user_touched_sel = 0;
     clear_passphrase_edit();
 
-    if (!g_bridge_ready) {
-        if (bridge_open()) {
-            g_bridge_ready = 1;
-            set_status_text("Wi-Fi bridge connected. Scanning...");
-            start_status_timer(0);
-        } else {
-            set_status_text("Built-in Wi-Fi needs AuroraCSM radio support.");
-            update_list_header();
-            update_controls_state();
-            return;
-        }
+    if (!g_ctrl.bridge_ready) {
+        reopen_ok = bridge_open();
     }
-
-    if (g_active_op == OP_STATUS) {
-        g_queued_op = OP_SCAN;
-    } else if (g_active_op == OP_NONE) {
-        if (!start_bridge_op(OP_SCAN, 0, 0, "")) {
-            set_status_text("Failed to start Wi-Fi scan.");
-        }
-    }
-    update_list_header();
-    update_controls_state();
+    wifi_ctrl_user_refresh(&g_ctrl, reopen_ok, now_ms, &act);
+    execute_action(&act, now_ms);
+    sync_ui_from_ctrl();
 }
 
 static void on_disconnect_clicked(void) {
+    WifiAction act;
+    DWORD now_ms = GetTickCount();
+
     g_custom_hint_active = 0;
+    g_user_touched_sel = 0;
     clear_passphrase_edit();
 
-    if (!g_bridge_ready) return;
-
-    if (g_active_op == OP_STATUS) {
-        g_queued_op = OP_DISCONNECT;
-        set_status_text("Waiting to disconnect...");
-    } else if (g_active_op == OP_NONE) {
-        if (start_bridge_op(OP_DISCONNECT, 0, 0, "")) {
-            set_status_text("Disconnecting from Wi-Fi...");
-            start_status_timer(6);
-        } else {
-            set_status_text("Failed to send disconnect request.");
-        }
-    }
-    update_list_header();
-    update_controls_state();
+    wifi_ctrl_user_disconnect(&g_ctrl, now_ms, &act);
+    execute_action(&act, now_ms);
+    sync_ui_from_ctrl();
 }
 
 static void on_join_clicked(void) {
     int sel;
-    const NetEntry *e;
+    const WifiNetEntry *e;
     int row_idx;
     int gen;
     int sec;
-    char ssid_copy[MAX_SSID_BUF];
+    char ssid_copy[WIFI_MAX_SSID_BUF];
+    WifiAction act;
+    DWORD now_ms;
 
-    if (!g_bridge_ready) return;
-    if (g_active_op != OP_NONE && g_active_op != OP_STATUS) return;
-    if (g_queued_op != OP_NONE) return;
-    if (g_scan_gen <= 0) {
+    if (!g_ctrl.bridge_ready) return;
+    if (g_ctrl.active_op != WIFI_OP_NONE && g_ctrl.active_op != WIFI_OP_STATUS) return;
+    if (g_ctrl.queued_op != WIFI_OP_NONE) return;
+    if (g_ctrl.scan_gen <= 0) {
         set_hint_text("Invalid scan generation. Click Refresh before joining.", 1);
         return;
     }
 
     sel = (int)SendMessageA(g_hwnd_list, LB_GETCURSEL, 0, 0);
-    if (sel < 0 || sel >= g_net_count) {
+    if (sel < 0 || sel >= g_ctrl.net_count) {
         set_hint_text("Select a WPA2 or OPEN network first.", 1);
         return;
     }
 
-    e = &g_nets[sel];
-    if (!is_supported_sec(e->sec)) {
+    e = &g_ctrl.nets[sel];
+    if (!wifi_is_supported_sec(e->sec)) {
         set_hint_text("Unsupported security type. Only WPA2 and OPEN networks can be joined.", 1);
         return;
     }
 
     row_idx = e->row_index;
-    gen = g_scan_gen;
+    gen = g_ctrl.scan_gen;
     sec = e->sec;
-    lstrcpynA(ssid_copy, e->ssid, MAX_SSID_BUF);
+    lstrcpynA(ssid_copy, e->ssid, WIFI_MAX_SSID_BUF);
 
-    if (sec == SEC_WPA2) {
-        /* Validate length and ASCII printability before queuing or sending */
-        char probe[MAX_PASS_LEN + 4];
-        int len = GetWindowTextLengthA(g_hwnd_pass);
-        int got;
-        int i;
-
-        if (len < MIN_PASS_LEN || len > MAX_PASS_LEN) {
-            set_hint_text("WPA2 passphrase must be 8 to 63 printable ASCII characters.", 1);
-            SetFocus(g_hwnd_pass);
+    if (sec == WIFI_SEC_WPA2) {
+        char probe[WIFI_MAX_PASS_LEN + 4];
+        if (!validate_passphrase_edit(probe, (int)sizeof(probe))) {
             return;
         }
         secure_zero(probe, sizeof(probe));
-        got = GetWindowTextA(g_hwnd_pass, probe, MAX_PASS_LEN + 2);
-        if (got != len) {
-            secure_zero(probe, sizeof(probe));
-            set_hint_text("WPA2 passphrase must be 8 to 63 printable ASCII characters.", 1);
-            SetFocus(g_hwnd_pass);
-            return;
-        }
-        for (i = 0; i < got; ++i) {
-            unsigned char c = (unsigned char)probe[i];
-            if (c < 0x20u || c > 0x7Eu) {
-                secure_zero(probe, sizeof(probe));
-                set_hint_text("Passphrase must contain printable ASCII only (characters 0x20-0x7E).", 1);
-                SetFocus(g_hwnd_pass);
-                return;
-            }
-        }
-        secure_zero(probe, sizeof(probe));
 
-        if (g_active_op == OP_STATUS) {
-            /* Do NOT retain passphrase in global memory; read fresh when OP_STATUS finishes */
-            g_queued_op = OP_JOIN;
-            g_queued_row = row_idx;
-            g_queued_gen = gen;
-            g_queued_sec = SEC_WPA2;
-            lstrcpynA(g_queued_ssid, ssid_copy, MAX_SSID_BUF);
-            set_status_text("Waiting for status update before joining...");
-        } else {
-            validate_and_send_wpa2_join(row_idx, gen);
+        now_ms = GetTickCount();
+        if (wifi_ctrl_user_join_wpa2(&g_ctrl, row_idx, gen, ssid_copy, now_ms, &act)) {
+            g_custom_hint_active = 0;
+            g_user_touched_sel = 0;
+            execute_action(&act, now_ms);
         }
-    } else if (sec == SEC_OPEN) {
+    } else if (sec == WIFI_SEC_OPEN) {
         char prompt[320];
         char short_ssid[68];
         int ans;
@@ -824,135 +424,69 @@ static void on_join_clicked(void) {
             return;
         }
 
-        if (!g_bridge_ready || g_scan_gen != gen || !row_still_matches(row_idx, SEC_OPEN, ssid_copy)) {
-            set_status_text("Network list changed; please re-select and try again.");
-            update_controls_state();
-            return;
-        }
-
-        if (g_active_op == OP_STATUS) {
-            g_queued_op = OP_JOIN;
-            g_queued_row = row_idx;
-            g_queued_gen = gen;
-            g_queued_sec = SEC_OPEN;
-            lstrcpynA(g_queued_ssid, ssid_copy, MAX_SSID_BUF);
-            set_status_text("Waiting for status update before joining open network...");
-        } else if (g_active_op == OP_NONE) {
-            if (start_bridge_op(OP_JOIN, row_idx, gen, "")) {
-                g_custom_hint_active = 0;
-                set_status_text("Sending open network join request...");
-                start_status_timer(20);
-            } else {
-                set_status_text("Failed to send open network join request.");
-            }
+        now_ms = GetTickCount();
+        if (wifi_ctrl_user_join_open(&g_ctrl, row_idx, gen, ssid_copy, now_ms, &act)) {
+            g_custom_hint_active = 0;
+            g_user_touched_sel = 0;
+            execute_action(&act, now_ms);
         }
     }
 
-    update_list_header();
-    update_controls_state();
+    sync_ui_from_ctrl();
 }
 
 static void on_poll_timer(void) {
     int r;
-    int finished_op;
-    char clean_status[256];
+    int old_sel = -1;
+    int had_old = 0;
+    int old_sec = WIFI_SEC_UNSUPPORTED;
+    char old_ssid[WIFI_MAX_SSID_BUF];
+    WifiAction act;
+    DWORD now_ms;
 
-    if (g_active_op == OP_NONE) {
+    if (g_ctrl.active_op == WIFI_OP_NONE) {
         KillTimer(g_hwnd, TIMER_POLL);
         return;
     }
 
     r = bridge_poll(g_generation_buf, g_status_buf, g_networks_buf);
-    if (r == 0) return;
+    if (r == BRIDGE_POLL_PENDING) return;
 
-    finished_op = g_active_op;
-    g_active_op = OP_NONE;
     KillTimer(g_hwnd, TIMER_POLL);
 
-    if (r < 0) {
-        tray_update(WIFI_UNKNOWN, 0);
-        g_startup_scan_pending = 0;
-        if (g_queued_op == OP_JOIN) {
-            clear_passphrase_edit();
-        }
-        clear_queued_op();
-
-        if (finished_op == OP_SCAN) {
-            set_status_text("Wi-Fi scan timed out or bridge error. Click Refresh to retry.");
-        } else if (finished_op == OP_JOIN) {
-            set_status_text("Join request timed out or bridge error.");
-        } else if (finished_op == OP_DISCONNECT) {
-            set_status_text("Disconnect timed out or bridge error.");
-        } else {
-            set_status_text("Status poll timed out or bridge error.");
-        }
-    } else if (r == 2) {
-        int new_gen = parse_generation(g_generation_buf);
-        g_startup_scan_pending = 0;
-        sanitize_status(g_status_buf, clean_status, (int)sizeof(clean_status));
-        apply_network_list(new_gen, g_networks_buf);
-
-        if (new_gen <= 0) {
-            if (clean_status[0]) {
-                char msg[300];
-                char trunc[220];
-                lstrcpynA(trunc, clean_status, (int)sizeof(trunc));
-                wsprintfA(msg, "Invalid scan generation. Host: %s", trunc);
-                set_status_text(msg);
-            } else {
-                set_status_text("Invalid scan generation received; click Refresh to retry.");
-            }
-        } else if (clean_status[0]) {
-            set_status_text(clean_status);
-        } else if (g_net_count == 0) {
-            set_status_text("No Wi-Fi networks found.");
-        } else {
-            set_status_text("Wi-Fi network scan complete.");
-        }
-    } else if (r == 3) {
-        if (finished_op == OP_STATUS) report_link(g_status_buf);
-        else if (finished_op == OP_DISCONNECT) tray_update(WIFI_UNKNOWN, 0);
-        sanitize_status(g_status_buf, clean_status, (int)sizeof(clean_status));
-        if (clean_status[0]) {
-            set_status_text(clean_status);
-        } else if (finished_op == OP_JOIN) {
-            set_status_text("Join request accepted; checking connection status...");
-        } else if (finished_op == OP_DISCONNECT) {
-            set_status_text("Disconnect request acknowledged.");
-        }
-
-        if (finished_op == OP_JOIN) {
-            start_status_timer(20);
-        } else if (finished_op == OP_DISCONNECT) {
-            start_status_timer(6);
-        } else if (finished_op == OP_STATUS && g_startup_scan_pending) {
-            g_startup_scan_pending = 0;
-            if (g_queued_op == OP_NONE) {
-                g_queued_op = OP_SCAN;
-            }
+    old_ssid[0] = '\0';
+    if (g_hwnd_list) {
+        old_sel = (int)SendMessageA(g_hwnd_list, LB_GETCURSEL, 0, 0);
+        if (old_sel >= 0 && old_sel < g_ctrl.net_count) {
+            had_old = 1;
+            old_sec = g_ctrl.nets[old_sel].sec;
+            lstrcpynA(old_ssid, g_ctrl.nets[old_sel].ssid, WIFI_MAX_SSID_BUF);
         }
     }
 
-    if (g_queued_op != OP_NONE) {
-        dispatch_queued_op();
+    now_ms = GetTickCount();
+    wifi_ctrl_on_reply(&g_ctrl, r, g_generation_buf, g_status_buf,
+                       g_networks_buf, now_ms, &act);
+
+    if (g_ctrl.list_updated) {
+        g_ctrl.list_updated = 0;
+        repopulate_network_list(had_old, old_sel, old_sec, old_ssid);
     }
 
-    update_list_header();
-    update_controls_state();
+    execute_action(&act, now_ms);
+    sync_ui_from_ctrl();
 }
 
-static void on_status_timer(void) {
-    if (!g_bridge_ready || g_confirming_open) return;
-    if (g_active_op != OP_NONE || g_queued_op != OP_NONE) return;
+static void on_tick_timer(void) {
+    WifiAction act;
+    DWORD now_ms = GetTickCount();
+    int pass_nonempty = (g_hwnd_pass && GetWindowTextLengthA(g_hwnd_pass) > 0) ? 1 : 0;
 
-    if (g_fast_status_ticks > 0) {
-        --g_fast_status_ticks;
-        if (g_fast_status_ticks == 0) {
-            SetTimer(g_hwnd, TIMER_STATUS, STATUS_IDLE_MS, NULL);
-        }
+    wifi_ctrl_on_tick(&g_ctrl, now_ms, g_confirming_open, pass_nonempty, &act);
+    if (act.kind != WIFI_ACT_NONE) {
+        execute_action(&act, now_ms);
+        sync_ui_from_ctrl();
     }
-
-    start_bridge_op(OP_STATUS, 0, 0, "");
 }
 
 static void layout_controls(HWND hwnd) {
@@ -1016,7 +550,7 @@ static void draw_network_item(const DRAWITEMSTRUCT *dis) {
     HFONT old_font;
     COLORREF bg, fg;
     HBRUSH br;
-    const NetEntry *e;
+    const WifiNetEntry *e;
     char rssi_buf[24];
     int supported;
     int selected;
@@ -1024,10 +558,10 @@ static void draw_network_item(const DRAWITEMSTRUCT *dis) {
     int ty;
 
     if (!dis || dis->CtlID != IDC_NETLIST) return;
-    if (dis->itemID == (UINT)-1 || dis->itemID >= (UINT)g_net_count) return;
+    if (dis->itemID == (UINT)-1 || dis->itemID >= (UINT)g_ctrl.net_count) return;
 
-    e = &g_nets[dis->itemID];
-    supported = is_supported_sec(e->sec);
+    e = &g_ctrl.nets[dis->itemID];
+    supported = wifi_is_supported_sec(e->sec);
     selected = (dis->itemState & ODS_SELECTED) ? 1 : 0;
 
     if (selected) {
@@ -1055,13 +589,14 @@ static void draw_network_item(const DRAWITEMSTRUCT *dis) {
     ExtTextOutA(dis->hDC, clip.left, ty, ETO_CLIPPED, &clip,
                 e->sec_text, lstrlenA(e->sec_text), NULL);
 
-    format_rssi(e, rssi_buf, (int)sizeof(rssi_buf));
+    wifi_format_rssi(e, rssi_buf, (int)sizeof(rssi_buf));
     clip.left = dis->rcItem.left + COL_SIG_X;
     clip.right = dis->rcItem.left + COL_SIG_X + COL_SIG_W;
     if (clip.right > dis->rcItem.right) clip.right = dis->rcItem.right;
-    if (e->has_rssi)
+    if (e->has_rssi) {
         wifi_draw_bars(dis->hDC, clip.left, dis->rcItem.top + (item_h + 13) / 2,
                        wifi_bars(e->rssi_dbm), fg);
+    }
     ExtTextOutA(dis->hDC, clip.left + 24, ty, ETO_CLIPPED, &clip,
                 rssi_buf, lstrlenA(rssi_buf), NULL);
 
@@ -1086,9 +621,8 @@ static void set_child_font(HWND hwnd) {
 }
 
 static void hide_picker(HWND hwnd) {
-    if (g_queued_op == OP_JOIN) clear_queued_op();
-    clear_passphrase_edit();
-    update_controls_state();
+    wifi_ctrl_on_hide(&g_ctrl);
+    sync_ui_from_ctrl();
     ShowWindow(hwnd, SW_HIDE);
 }
 
@@ -1099,6 +633,8 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         HDC hdc;
         HFONT old_font;
         TEXTMETRICA tm;
+        WifiAction act;
+        DWORD now_ms;
 
         g_hwnd = hwnd;
         g_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
@@ -1197,27 +733,17 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         set_child_font(g_hwnd_close);
 
         SendMessageA(g_hwnd_list, LB_SETITEMHEIGHT, 0, MAKELPARAM(g_item_height, 0));
-        SendMessageA(g_hwnd_pass, EM_SETLIMITTEXT, MAX_PASS_LEN, 0);
+        SendMessageA(g_hwnd_pass, EM_SETLIMITTEXT, WIFI_MAX_PASS_LEN, 0);
 
         layout_controls(hwnd);
-
         tray_start(hwnd);
-        if (bridge_open()) {
-            g_bridge_ready = 1;
-            g_startup_scan_pending = 1;
-            set_status_text("Checking built-in Wi-Fi status...");
-            start_status_timer(0);
-            if (!start_bridge_op(OP_STATUS, 0, 0, "")) {
-                g_startup_scan_pending = 0;
-                set_status_text("Wi-Fi bridge busy; click Refresh to scan.");
-            }
-        } else {
-            g_bridge_ready = 0;
-            set_status_text("Built-in Wi-Fi needs AuroraCSM radio support.");
-        }
 
-        update_list_header();
-        update_controls_state();
+        now_ms = GetTickCount();
+        wifi_ctrl_init(&g_ctrl, bridge_open(), now_ms, &act);
+        SetTimer(hwnd, TIMER_TICK, TICK_INTERVAL_MS, NULL);
+        execute_action(&act, now_ms);
+        sync_ui_from_ctrl();
+
         SetFocus(g_hwnd_list);
         return 0;
     }
@@ -1256,8 +782,8 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             on_poll_timer();
             return 0;
         }
-        if (wParam == TIMER_STATUS) {
-            on_status_timer();
+        if (wParam == TIMER_TICK) {
+            on_tick_timer();
             return 0;
         }
         break;
@@ -1285,9 +811,9 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if (id == IDOK) {
             HWND focus = GetFocus();
             int sel = (int)SendMessageA(g_hwnd_list, LB_GETCURSEL, 0, 0);
-            if (focus == g_hwnd_list && sel >= 0 && sel < g_net_count &&
-                g_nets[sel].sec == SEC_WPA2 &&
-                GetWindowTextLengthA(g_hwnd_pass) < MIN_PASS_LEN &&
+            if (focus == g_hwnd_list && sel >= 0 && sel < g_ctrl.net_count &&
+                g_ctrl.nets[sel].sec == WIFI_SEC_WPA2 &&
+                GetWindowTextLengthA(g_hwnd_pass) < WIFI_MIN_PASS_LEN &&
                 IsWindowEnabled(g_hwnd_pass)) {
                 SetFocus(g_hwnd_pass);
             } else {
@@ -1300,6 +826,7 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (sel != g_last_sel) {
                 clear_passphrase_edit();
                 g_last_sel = sel;
+                g_user_touched_sel = 1;
             }
             g_custom_hint_active = 0;
             update_controls_state();
@@ -1307,10 +834,10 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
         if (id == IDC_NETLIST && code == LBN_DBLCLK) {
             int sel = (int)SendMessageA(g_hwnd_list, LB_GETCURSEL, 0, 0);
-            if (sel >= 0 && sel < g_net_count) {
-                if (g_nets[sel].sec == SEC_WPA2 && IsWindowEnabled(g_hwnd_pass)) {
+            if (sel >= 0 && sel < g_ctrl.net_count) {
+                if (g_ctrl.nets[sel].sec == WIFI_SEC_WPA2 && IsWindowEnabled(g_hwnd_pass)) {
                     SetFocus(g_hwnd_pass);
-                } else if (g_nets[sel].sec == SEC_OPEN && IsWindowEnabled(g_hwnd_join)) {
+                } else if (g_ctrl.nets[sel].sec == WIFI_SEC_OPEN && IsWindowEnabled(g_hwnd_join)) {
                     on_join_clicked();
                 }
             }
@@ -1349,14 +876,13 @@ static LRESULT CALLBACK picker_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     case WM_DESTROY:
         tray_stop();
         KillTimer(hwnd, TIMER_POLL);
-        KillTimer(hwnd, TIMER_STATUS);
+        KillTimer(hwnd, TIMER_TICK);
         clear_passphrase_edit();
-        clear_queued_op();
-        if (g_bridge_ready) {
+        if (g_ctrl.bridge_ready) {
             bridge_close();
-            g_bridge_ready = 0;
+            g_ctrl.bridge_ready = 0;
         }
-        g_active_op = OP_NONE;
+        g_ctrl.active_op = WIFI_OP_NONE;
         PostQuitMessage(0);
         return 0;
     }

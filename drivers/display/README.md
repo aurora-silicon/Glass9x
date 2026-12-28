@@ -1,6 +1,10 @@
 # Display binding and read-only validation (Windows 95, 98 FE/SE and Me)
 
-The J516c AuroraCsm presents `PCI\VEN_1234&DEV_1111` (PCI class `030000`, Bochs VBE Dispi `0x01CE`/`0x01CF`, VBE 3.0 Option ROM at `0xC0000`, 16 MiB LFB at `0xE0000000` and EDID 1.3 via `INT 10h AX=4F15h`).
+For the 3456 × 2234 desktop, 192 DPI, DCP brightness and 120 Hz mode,
+see the [optional panel profile](panel/). It uses a 32 MiB aperture and
+a separate minidriver. Keep the VGA recovery image available.
+
+The baseline J516c AuroraCsm presents `PCI\VEN_1234&DEV_1111` (PCI class `030000`, Bochs VBE Dispi `0x01CE`/`0x01CF`, VBE 3.0 Option ROM at `0xC0000`, 16 MiB LFB at `0xE0000000` and EDID 1.3 via `INT 10h AX=4F15h`).
 
 - **Windows 95 OSR2**: Boots through inbox `MSDISP.INF` Standard Display Adapter (VGA, `VGA.DRV`, `*vdd`, 640×480 16-color Mode `12h`). Keep that working path for recovery.
 - **Windows 98 FE, Windows 98 SE and Windows Me**: The inbox display INF (`MSDISP.INF` on 98 and `MILLDISP.INF` on Me) matches `PCI\CC_0300` (`Standard PCI Graphics Adapter (VGA)`) using each OS's own `VGA.DRV`, VDD settings and registry schema. **Do not stage or install `G9XDISP.INF` on Windows 98 FE/SE or Me.**

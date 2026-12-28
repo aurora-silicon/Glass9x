@@ -29,6 +29,7 @@ WIN9X_CFLAGS = -Os -march=i486 -fno-ident -ffreestanding -fno-stack-protector \
 win9x: baseline build/G9XBUS.EXE build/G9START.EXE
 	$(MAKE) -C drivers/display verify
 	$(MAKE) -C drivers/storage verify
+	$(MAKE) -C drivers/usb verify
 	$(MAKE) -C drivers/smc verify
 	$(MAKE) -C drivers/trackpad verify
 	$(MAKE) -C tools/g9xapm verify
@@ -44,7 +45,14 @@ build/G9START.EXE: tools/win9x/start.c tools/j516c/identity.c tools/j516c/identi
 	  -o $@ tools/win9x/start.c tools/j516c/identity.c -ladvapi32 -lkernel32 -luser32
 
 .PHONY: win9x-lab
-win9x-lab: win9x build/G9XLAB.DRV build/G9XTEST.DRV build/LAB.EXE build/VERIFY.EXE
+win9x-lab: win9x win9x-graphics build/G9XLAB.DRV build/G9XTEST.DRV build/LAB.EXE build/VERIFY.EXE
+
+.PHONY: win9x-graphics win9x-graphics-package
+win9x-graphics:
+	$(MAKE) -C drivers/graphics
+
+win9x-graphics-package: win9x-graphics
+	python3 -B tools/win9x/package.py --graphics
 
 build/G9XLAB.DRV: tools/win9x/lab/launch.asm
 	mkdir -p build
@@ -64,6 +72,37 @@ build/VERIFY.EXE: tools/win9x/lab/verify.c Makefile
 	$(CC32) $(WIN9X_CFLAGS) -Wl,--entry,_WinMainCRTStartup@0,--subsystem,windows:4.0 \
 	  -o $@ $< -lkernel32 -luser32
 
+.PHONY: win9x-inventory win9x-devices
+win9x-inventory: build/G9XBUS.EXE
+	$(MAKE) -C drivers/usb verify
+	python3 -B tools/win9x/package.py --inventory
+
+win9x-devices:
+	python3 -B tools/win9x/devices.py --list
+
 .PHONY: win9x-package
 win9x-package: win9x
 	python3 -B tools/win9x/package.py
+
+# Optional J516c DCP lab. Keep the VGA recovery profile in the default build.
+PANEL_DIR = drivers/display/panel
+PANEL_FLAGS = $(WIN9X_CFLAGS) -fno-builtin -Wl,--entry,_WinMainCRTStartup@0,--subsystem,windows:4.0
+.PHONY: win9x-panel panel-profile
+panel-profile:
+	python3 -B tools/win9x/devices.py --target "$${GLASS9X_TARGET-j516c}" --require panel > /dev/null
+
+build/G9PANEL.DRV build/G9DPI.EXE build/G9SIZE.EXE build/HDTEST.EXE: | panel-profile
+win9x-panel: build/G9PANEL.DRV build/G9DPI.EXE build/G9SIZE.EXE build/HDTEST.EXE
+
+build/G9PANEL.DRV: $(PANEL_DIR)/g9panel.asm Makefile
+	mkdir -p build
+	$(NASM) -f bin -Werror -DXRES=3456 -DYRES=2234 -DDPI=192 $< -o $@
+
+build/G9DPI.EXE: $(PANEL_DIR)/g9dpi.c Makefile
+	mkdir -p build
+	$(CC32) $(PANEL_FLAGS) -o $@ $< -ladvapi32 -luser32 -lkernel32
+
+build/HDTEST.EXE: PANEL_PROBE = -DG9_PROBE
+build/HDTEST.EXE build/G9SIZE.EXE: $(PANEL_DIR)/hdtest.c $(PANEL_DIR)/metrics.h Makefile
+	mkdir -p build
+	$(CC32) $(PANEL_FLAGS) $(PANEL_PROBE) -o $@ $< -lgdi32 -luser32 -lkernel32

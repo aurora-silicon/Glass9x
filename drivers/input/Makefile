@@ -20,6 +20,19 @@ LDFLAGS := -nostdlib -s \
 
 LIBS    := -lkernel32 -luser32 -lgdi32 -ladvapi32
 
+WIN95_ALLOWED_IMPORTS := \
+	RegCloseKey RegEnumKeyExA RegOpenKeyExA RegQueryValueExA \
+	CreateSolidBrush DeleteObject GetStockObject SelectObject SetBkMode SetTextColor \
+	CloseHandle CreateFileA ExitProcess GetCommandLineA GetModuleHandleA \
+	GetPrivateProfileStringA GetTickCount GetVersionExA IsBadReadPtr WriteFile \
+	AdjustWindowRectEx BeginPaint CreateWindowExA DefWindowProcA DestroyWindow \
+	DispatchMessageA DrawFocusRect DrawTextA EndPaint FillRect FindWindowA \
+	FrameRect GetClientRect GetKeyboardType GetKeyState GetMessageA GetSystemMetrics \
+	InvalidateRect KillTimer LoadCursorA LoadIconA MessageBoxA PostMessageA \
+	PostQuitMessage PtInRect RegisterClassA ReleaseCapture SetCapture SetFocus \
+	SetForegroundWindow SetTimer ShowWindow SystemParametersInfoA TranslateMessage \
+	UpdateWindow
+
 .PHONY: all verify clean
 
 all: $(OUT)
@@ -41,10 +54,22 @@ verify: $(OUT)
 	echo "$$hdr" | grep -q 'Windows GUI'; \
 	dlls="$$(echo "$$hdr" | awk '/DLL Name:/{print $$3}' | sort)"; \
 	test "$$dlls" = "$$(printf 'ADVAPI32.dll\nGDI32.dll\nKERNEL32.dll\nUSER32.dll')" || { echo "Unexpected DLLs: $$dlls"; exit 1; }; \
+	imps="$$(echo "$$hdr" | awk '/^[[:space:]]+[0-9a-fA-F]+[[:space:]]+<none>[[:space:]]+[0-9a-fA-F]+[[:space:]]+[A-Za-z_][A-Za-z0-9_]*$$/{print $$4}')"; \
+	test -n "$$imps" || { echo "ERROR: Failed to parse PE imports"; exit 1; }; \
+	if echo "$$hdr" | awk '/The Import Tables/,/PE File Base Relocations/ { if (NF >= 3 && $$3 == "<none>" && $$2 != "<none>") exit 0 } END { exit 1 }'; then \
+		echo "ERROR: Unexpected ordinal-only import found in $(OUT)"; exit 1; \
+	fi; \
+	allowed=" $(WIN95_ALLOWED_IMPORTS) "; \
+	for sym in $$imps; do \
+		case "$$allowed" in \
+			*" $$sym "*) ;; \
+			*) echo "ERROR: Unapproved/post-Win95 import found: $$sym"; exit 1 ;; \
+		esac; \
+	done; \
 	if $(OBJDUMP) -d "$(OUT)" | grep -Eiq '\b(cmov[a-z]+|rdtsc|cpuid|fcomi[a-z]*|fucomi[a-z]*|ud2|emms|sysenter|syscall|movd|movq|pxor|xmm[0-7]|mm[0-7])\b'; then \
 		echo "ERROR: Non-i486 instruction found in $(OUT)"; exit 1; \
 	fi; \
-	echo "Verified $(OUT) (Win95/98/Me i486 PE32, no CRT)"
+	echo "Verified $(OUT) (Win95/98/Me i486 PE32, no CRT, strict Win95 imports)"
 
 clean:
 	rm -f "$(OUT)"

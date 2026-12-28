@@ -2,8 +2,8 @@
 
 Repeatable, read-only Windows 9x (Windows 95 OSR2, Windows 98 FE, Windows 98 SE and Windows Me) and DOS acceptance probes for standard APM BIOS bring-up in Glass9x. Both tools perform **no power actions** (never suspend, standby, shutdown, enable/disable, or engage/disengage power management) and produce short, deterministic, non-sensitive 7-bit ASCII reports.
 
-- **`../../build/G9XAPM.EXE`**: Native Windows 95 OSR2 i486 PE32 executable (no CRT, GUI subsystem `4.0`, zero windows/dialogs, compatible with Windows 95, 98, 98 SE and Me). Records OS edition/build (`os:`) and shell/tray presence (`shell: explorer=... systray=...`), resolves `KERNEL32!GetSystemPowerStatus` dynamically, polls 3 times spaced 3 seconds apart without disrupting the UI, cross-checks against the AuroraCsm `G9SM` block at `0x000FD000` when present, and writes `C:\G9X\APMWIN.TXT`.
-- **`../../build/G9XAPM.COM`**: 16-bit NASM DOS `.COM` probe. Queries `INT 15h AX=5300h` (APM installation check) and `INT 15h AX=530Ah BX=0001h` (get power status for all APM devices), negotiates a real-mode APM connection (`5301h`, plus `530Eh` driver version when APM >= 1.1) only if `530Ah` reports `AH=03h` (interface not connected), disconnects (`5304h`) **only if this tool opened the connection**, and prints the report to DOS stdout.
+- **`../../build/G9XAPM.EXE`**: Native Windows 95 OSR2 i486 PE32 executable (no CRT, GUI subsystem `4.0`, zero windows/dialogs, compatible with Windows 95, 98, 98 SE and Me). Records OS edition/build (`os:`) and shell/tray presence (`shell: explorer=... systray=...`), resolves `KERNEL32!GetSystemPowerStatus` dynamically, polls 3 times spaced 3 seconds apart without disrupting the UI, cross-checks against the AuroraCsm `G9SM` block at `0x000FD000` (including thermal/fan/workload-guard visibility, power transitions and low-battery/staleness alerts), writes `C:\G9X\APMWIN.TXT`, and on verified Win9x AuroraCsm hosts only (suppressible via `/nomarkers`) emits fixed `[G9APM]` ASCII markers on COM1 (`0x3F8`) for lab verification.
+- **`../../build/G9XAPM.COM`**: 16-bit NASM DOS `.COM` probe. Queries `INT 15h AX=5300h` (APM installation check), `INT 15h AX=530Ah BX=0001h` (get power status for all APM devices), and when APM `>= 1.2` also performs a non-fatal read-only `INT 15h AX=5310h BX=0000h` (APM 1.2 Get Capabilities) to confirm standby/suspend/wake support without triggering any power transition. Negotiates a real-mode APM connection (`5301h`, plus `530Eh` driver version when APM >= 1.1) only if `530Ah` reports `AH=03h` (interface not connected), disconnects (`5304h`) **only if this tool opened the connection**, and prints the report to DOS stdout. Never calls `530Bh` (Get PM Event) because doing so consumes `ApmPowerChanged` and would steal notifications from `VPOWERD`.
 
 ## Failure modes (designed before implementation)
 
@@ -35,13 +35,19 @@ Repeatable, read-only Windows 9x (Windows 95 OSR2, Windows 98 FE, Windows 98 SE 
    - *Handling*: Ensures `C:\G9X` exists via `CreateDirectoryA` (ignoring `ERROR_ALREADY_EXISTS`), formats the full report into a bounds-checked ASCII buffer with CRLF endings, writes via `CreateFileA(..., CREATE_ALWAYS, ...)`, loops `WriteFile` until all bytes are written, calls `FlushFileBuffers`, and closes the handle. Exits with code `1` on file error.
 9. **Sensitive or non-deterministic output**:
    - *Risk*: Report leaks host/user/license metadata or varies across runs due to wall-clock timestamps.
-   - *Handling*: Emits only fixed header fields, numeric OS version/build (`GetVersionExA` without `szCSDVersion`), shell/tray presence booleans (`Shell_TrayWnd` / `SystemTray_Main`), rounded elapsed poll seconds (`0s`, `3s`, `6s`), power telemetry, `G9SM` sequence/valid/power fields, and deterministic summary status.
+   - *Handling*: Emits only fixed header fields, numeric OS version/build (`GetVersionExA` without `szCSDVersion`), shell/tray presence booleans (`Shell_TrayWnd` / `SystemTray_Main`), rounded elapsed poll seconds (`0s`, `3s`, `6s`), power/thermal/fan/workload-guard telemetry, transition counts, `G9SM` sequence/valid/power fields, and deterministic summary status.
+10. **Unsafe COM1 serial markers or Ring-3 high-memory reads**:
+   - *Risk*: Unconditional `outb 0x3F8` faults on Windows NT/Wine or disturbs real COM1 hardware on non-Aurora Win9x PCs; dereferencing ACPI tables in high guest RAM (`RSDT`/`FADT`/`DSDT`) faults in Win9x Ring 3.
+   - *Handling*: Probes only `0x000E0000..0x000FFFFF` via `IsBadReadPtr`. Emits fixed `[G9APM]` COM1 markers only when `/nomarkers` is absent, `GetVersionExA` confirms Windows 9x (`platform=1, major=4`), and AuroraCsm BIOS banner (`0x000FE000`) or Aurora RSDP (`0x000E0000`) validates.
+11. **Report buffer overflow with thermal/transition lines**:
+   - *Risk*: Adding `g9sm_therm:`, `transitions:`, and `alerts:` lines overflows the static report buffer and exits with code `1`.
+   - *Handling*: Increases `REPORT_CAP` to `6144` bytes in `.bss` (keeping stack frames tiny and zero binary bloat) while preserving bounds checking on every write.
 
 ### `G9XAPM.COM` (16-bit NASM DOS probe)
 
 1. **Missing APM BIOS or bogus `5300h` signature**:
    - *Risk*: Unhandled `INT 15h` leaves `CF=0` with stale `BX`, causing false detection.
-   - *Handling*: Pre-initializes `BX=0`, `CX=0`, `DX=0`, and sets `CF=1` (`STC`) before `INT 15h AX=5300h`. Requires both `CF=0` and `BX=504Dh` (`"PM"`). Exits with code `1` without calling connect, status, or disconnect.
+   - *Handling*: Pre-initializes `BX=0`, `CX=0`, `DX=0`, and sets `CF=1` (`STC`) before `INT 15h AX=5300h`. Requires both `CF=0` and `BX=504Dh` (`"PM"`). Exits with code `1` without calling connect, status, capabilities, or disconnect.
 2. **`530Ah BX=1` requires an active APM connection**:
    - *Risk*: Strict APM BIOS returns `CF=1, AH=03h` (interface not connected) until a connection is established.
    - *Handling*: Calls `INT 15h AX=530Ah BX=0001h` first. Only if `CF=1` and `AH=03h`, calls `INT 15h AX=5301h BX=0000h` (real-mode connect). If `5301h` succeeds (`CF=0`), sets `opened_conn=1`, negotiates APM driver version via `530Eh` (capped at `0102h`) when BIOS version `>= 1.1` (non-fatal if unsupported), and retries `530Ah BX=0001h`.
@@ -50,11 +56,14 @@ Repeatable, read-only Windows 9x (Windows 95 OSR2, Windows 98 FE, Windows 98 SE 
    - *Handling*: Calls `530Eh` and `5304h` **only** when `opened_conn == 1` (i.e., this process's own `5301h` returned `CF=0`). If `530Ah` worked without connecting, or if `5301h` returned `02h`/`05h`/`07h` (already connected) or any error, `5304h` is never called.
 4. **Leaking an opened real-mode connection on failure or Ctrl-C**:
    - *Risk*: Early exit on `530Ah` retry error or Ctrl-C during console output leaves the real-mode interface connected, blocking Windows 9x `VPOWERD` from connecting `5303h` later.
-   - *Handling*: Executes all `INT 15h` calls—including `5304h` disconnect whenever `opened_conn == 1`, regardless of retry `530Ah` outcome—and stores all raw registers in memory **before** writing any stdout output.
-5. **Stale registers on APM 1.0 BIOS or mis-decoded `530Ah` / APM error values**:
+   - *Handling*: Executes all `INT 15h` calls—including `5310h` capabilities and `5304h` disconnect whenever `opened_conn == 1`, regardless of retry `530Ah` outcome—and stores all raw registers in memory **before** writing any stdout output.
+5. **APM 1.2 `5310h` capability probe breaking pre-1.2 BIOSes or stealing `530Bh` events**:
+   - *Risk*: Calling `5310h` on APM 1.0/1.1 BIOSes or failing `PASS` on `0Ch`/`86h` causes false probe failures; calling `530Bh` would consume `ApmPowerChanged` from `VPOWERD`.
+   - *Handling*: Calls `INT 15h AX=5310h BX=0000h` only when `5300h` succeeded with `PM` and version `>= 1.2` (`0x0102`), pre-sets `BX=0`, `CX=0`, `STC`, treats `CF=1` as informational (`apm_5310: err=...`) without affecting `result:` or exit codes, and never calls `530Bh`.
+6. **Stale registers on APM 1.0 BIOS or mis-decoded `530Ah` / APM error values**:
    - *Risk*: APM 1.0 BIOS leaves `CH` and `DX` untouched; `FFh`/`FFFFh` misread as percentages/bitmasks; `DX` bit 15 (minutes vs seconds) misread as seconds; `06h`/`08h` PM-unsupported error codes mislabeled.
-   - *Handling*: Pre-fills `CX=0FFFFh`, `DX=0FFFFh`, and `STC` before every `530Ah` call. Checks `FFh`/`FFFFh` before bit/unit decoding, reports `CL > 100` as `invalid`, decodes `DX` bit 15 (`0`=seconds `s`, `1`=minutes `m`), decodes APM 1.2 error codes `01h..0Ch` and `86h` (including `06h=pm16_unsupp`, `08h=pm32_unsupp`), and always prints raw hex alongside decoded labels.
-6. **BIOS register clobbering or redirection breakage**:
+   - *Handling*: Pre-fills `CX=0FFFFh`, `DX=0FFFFh`, and `STC` before every `530Ah` call. Checks `FFh`/`FFFFh` before bit/unit decoding, reports `CL > 100` as `invalid`, decodes `DX` bit 15 (`0`=seconds `s`, `1`=minutes `m`), decodes APM 1.2 error codes `01h..0Ch`, `60h`, `80h` and `86h`, and always prints raw hex alongside decoded labels.
+7. **BIOS register clobbering or redirection breakage**:
    - *Risk*: BIOS `INT 15h` modifies `DS`/`ES`/`BP`; BIOS `INT 10h` output bypasses DOS redirection (`>`).
    - *Handling*: Preserves `DS`, `ES`, and `BP` around every `INT 15h` call and writes 7-bit ASCII CRLF lines exclusively via DOS `INT 21h AH=40h BX=1` (stdout handle).
 
@@ -94,13 +103,15 @@ Always use a disposable disk copy and keep physical Mac storage inaccessible to 
 
 ### 1. DOS probe (`G9XAPM.COM`)
 
-- **Windows 95 OSR2 / 98 FE / 98 SE**: Boot real-mode DOS (`F8 -> Command Prompt Only` or `BootGUI=0`) before starting Windows to test raw BIOS APM (`5300h`, `5301h`, `530Eh`, `530Ah`, `5304h`), then also run inside a Windows MS-DOS Prompt to verify non-disruptive behavior while `VPOWERD` is active.
+- **Windows 95 OSR2 / 98 FE / 98 SE**: Boot real-mode DOS (`F8 -> Command Prompt Only` or `BootGUI=0`) before starting Windows to test raw BIOS APM (`5300h`, `5301h`, `530Eh`, `530Ah`, `5310h`, `5304h`), then also run inside a Windows MS-DOS Prompt to verify non-disruptive behavior while `VPOWERD` is active.
 - **Windows Me**: Boot a separate real-mode DOS boot disk / Windows Me Emergency Boot Disk (EBD) for the raw BIOS check, and run inside a Windows Me MS-DOS Prompt for the VM86 check.
 
 ```bat
 G9XAPM.COM > APMDOS.TXT
 TYPE APMDOS.TXT
 ```
+
+Check `apm_5310:` in `APMDOS.TXT`: on AuroraCsm APM 1.2, expect `apm_5310: ok batt=1 caps=0x0000(none)`, confirming BIOS advertises zero standby/suspend/wake capabilities.
 
 Expected exit codes (`ERRORLEVEL`):
 - `0`: `PASS` — `5300h` and `530Ah BX=1` succeeded (and `5304h` succeeded if this tool opened a connection) with at least one known power field.
@@ -116,13 +127,16 @@ START /W C:\G9X\G9XAPM.EXE
 TYPE C:\G9X\APMWIN.TXT
 ```
 
-`G9XAPM.EXE` runs silently for ~6 seconds (3 polls at `t=0s`, `t=3s`, `t=6s`), writes `C:\G9X\APMWIN.TXT` (creating `C:\G9X` if needed), flushes the file, and exits without opening any window.
+`G9XAPM.EXE` runs silently for ~6 seconds (3 polls at `t=0s`, `t=3s`, `t=6s`), writes `C:\G9X\APMWIN.TXT` (creating `C:\G9X` if needed), flushes the file, and exits without opening any window. Pass `/nomarkers` to suppress COM1 (`0x3F8`) fixed `[G9APM]` markers on verified AuroraCsm hosts.
 
 Check in `C:\G9X\APMWIN.TXT`:
 - `os:` matches the guest (`win95 4.0.1111`, `win98 4.10.1998`, `win98se 4.10.2222`, or `winme 4.90.3000`).
 - `shell: explorer=yes systray=yes` when validating the desktop battery tray.
+- `g9sm_therm:` records SoC/battery temperatures, fan policy, fan RPM/max and the temperature band (`off`, `high`, `very_high`, `held_high`, `held_very_high`, `uncertain`, `na`).
+- `transitions:` and `alerts:` record AC/charging/percentage/sequence transitions, low-battery status (`no`/`low`/`critical`/`na`), temperature band and `g9sm_stale` (`yes`/`no`/`na`).
 - In APM mode with live `G9SM`: `win32_ok=3/3`, `win32_known=3/3`, `g9sm_ok=3/3`, `g9sm_seq_adv=yes`, `xcheck=match` (or `near`), `result: PASS`.
 - In ACPI mode without DSDT `PNP0C0A`/`ACPI0003`: expect `xcheck=mismatch (... batt=no_battery)` or `partial` while `g9sm_ok=3/3` remains valid, confirming why the native battery tray is absent without masking the failure.
+- In lab serial logs on verified Win9x AuroraCsm hosts: expect fixed `[G9APM]` lines (`api=`, `g9sm=`, `xcheck=`, optional `transition=`, `batt=`, `thermal_band=`, `result=`).
 
 Expected exit codes:
 - `0`: `PASS` — Report written, `GetSystemPowerStatus` present and returned `1` on all 3 polls with at least one valid known field and no SMC mismatch or partial result.
@@ -130,12 +144,11 @@ Expected exit codes:
 - `2`: `API_UNAVAILABLE` — Report written, `KERNEL32!GetSystemPowerStatus` not exported.
 - `3`: `API_FAILED` — Report written, `GetSystemPowerStatus` returned `0` (`FALSE`) on one or more polls.
 - `4`: `ALL_UNKNOWN` — Report written, all 3 polls returned `1`, but every field was `unknown` or invalid.
-
-- `5` indicates `SMC_MISMATCH` or `SMC_PARTIAL`. Windows returned a power status that disagreed with the SMC or omitted battery information.
+- `5` indicates `SMC_MISMATCH` or `SMC_PARTIAL`. Windows disagreed with the SMC or omitted battery information, or the detected G9SM block never advanced, reported no valid percentage or supplied no comparable data. An advancing sequence with empty samples can occur when the firmware closes its power session during a guest reboot.
 
 ## Cross-check with `G9SM` (`0x000FD000`)
 
-When AuroraCsm exposes the 32-byte `G9SM` telemetry block at linear `0x000FD000`, `G9XAPM.EXE` reads it safely via `IsBadReadPtr` + seqlock on every poll and compares:
+When AuroraCsm exposes the 32-byte `G9SM` telemetry block at linear `0x000FD000`, `G9XAPM.EXE` reads it safely via `IsBadReadPtr` + seqlock on every poll, records temperature and fan fields (`g9sm_therm:`), counts transitions (`transitions:`), and compares:
 - `ACLineStatus` (`0`/`1`) vs `G9SM.ext_pwr` (validity bit `0x0002`)
 - Battery presence: if `G9SM` reports a valid battery (`0..100%`) while Win32 sets `no_battery` (`BatteryFlag & 0x80`, `!= 0xFF`), reports `mismatch (... batt=no_battery)`.
 - `BatteryLifePercent` (`0..100`) vs `G9SM.batt_pct` (validity bit `0x0001`), reporting exact signed `pct_diff` (`match` when `0`, `near` when `|diff| <= 2`, `mismatch` when `|diff| > 2`)
@@ -146,4 +159,12 @@ When AuroraCsm exposes the 32-byte `G9SM` telemetry block at linear `0x000FD000`
 
 ## Qualification limits
 
-The DOS probe and 95 control matched the simulated battery. The Win32 power results during 98 SE and Me Setup vary with driver initialization. After installation, both desktop probes passed against the J516c battery under Explorer. See the [test record](../../docs/j516c-win9x.md).
+Previous runs verified the DOS probe and 95 control against simulated battery data and desktop probes against the J516c battery on 98 SE and Me (see the [test record](../../docs/j516c-win9x.md)). The P0 updates (`5310h` capability reporting in `G9XAPM.COM`, plus `g9sm_therm:`, `transitions:`, `alerts:` and gated `[G9APM]` COM1 markers in `G9XAPM.EXE`) are verified via isolated cross-builds, QEMU real-mode x86 execution (`G9XAPM.COM`), and host-emulation replays (`G9XAPM.EXE`); on-guest Win95/98 SE/Me and physical J516c runs remain to be executed by the parent workflow.
+
+
+## Dedicated lab report
+
+`G9XAPM.EXE /labcheck` writes `C:\G9X\APMTEST.TXT`. The normal startup
+probe still writes `APMWIN.TXT`. The verifier waits for the child, checks
+its exit code and reads its report. The monitor and probe derive temperature
+bands from the sensor. G9SM v1 does not expose the firmware delay.

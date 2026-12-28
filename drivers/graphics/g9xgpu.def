@@ -1,0 +1,16 @@
+LIBRARY G9XGPU.DLL
+EXPORTS
+ g9_begin
+ g9_clear
+ g9_triangle
+ g9_read
+ g9_present
+ g9_end
+ g9_triangle_ex
+ g9_texture
+ g9_depth_clear
+ g9_blit
+
+ g9_renderer
+ g9_timing
+ g9_triangle_fx

@@ -10,6 +10,9 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[2] / "tools/win9x"))
+from devices import backend_args
+
 LIMIT = 3 * 1024 * 1024
 ROLES = ("firmware", "nvram", "signature", "clm", "txcap", "calibration_msf")
 CSM_FILES = ("AuroraCsm.inf", "AuroraCsmBios.c", "AuroraCsmDevices.c",
@@ -82,6 +85,8 @@ def build(args):
             shutil.copyfile(args.csm / name, overlay / name)
         # Apply to the copies only. A generic Mu checkout lacks the volatile boot hooks.
         subprocess.run(["git", "apply", str(HERE / "csm.patch")], cwd=overlay, check=True)
+        # Keep the host SMC session and thermal timer through a guest reboot.
+        subprocess.run(["git", "apply", HERE.parent / "restart-power.patch"], cwd=overlay, check=True)
         if "G9Startup(H);" not in (overlay / "AuroraCsmUefiHost.c").read_text():
             raise ValueError("radio patch did not apply in the output directory")
     control = HERE / "control" / "g9_control.c"
@@ -137,7 +142,7 @@ if __name__ == "__main__":
     parser.add_argument("--autojoin", action="store_true")
     parser.add_argument("--guest", choices=("win95", "win98", "winme"), default="win95",
                         help="volatile disk and ISO names, win98 covers both editions")
-    args = parser.parse_args()
+    args = backend_args(parser, "radio")
     if args.guest != "win95" and not args.csm:
         parser.error("--guest win98/winme requires --csm")
     if args.autojoin and not args.csm:

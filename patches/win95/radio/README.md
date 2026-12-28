@@ -33,6 +33,34 @@ The glue uses J516c-specific PCI and DART mappings and polls the radio from firm
 
 The default build uses the manual picker. The [optional Keychain boot profile](../../../tools/autojoin/README.md) adds association before the guest starts.
 
+### Firmware prerequisites
+
+The lab used a staged Mu tree based on `a5c9dcd1a57a61df680bd96b765e914d1770a2ba`
+with temporary disk transport, guest restart, SMC sampling and input
+changes. A pristine checkout of that revision lacks the volatile boot
+hooks. Verify the staged tree contains `TempSave`, `PollLegacyPower`
+and the thermal timer before applying the overlay. Keep the unmodified
+Mu tree separate. The library-only command works without these hooks.
+
+The optional stationary-fan change targets Aura
+`32824a70e6eefe831a92e933018c757fff834f4c`. See the
+[cooling procedure](../cooling/README.md) for patch order and checks.
+When AGX is attached, a failed checkpoint requests GPU shutdown
+before the firmware parks. A successful in-guest reboot keeps the GPU live.
+
+## Power across guest restarts
+
+With `--csm` the builder applies [restart-power.patch](../restart-power.patch)
+after the radio hooks. During a single-vCPU restart of the volatile HDD,
+keep the parent firmware's sampling timer and SMC session alive. Disabling
+TSO in the retiring machine's destructor also ends the Aura power session.
+Detach that callback on the retiring copy only and request a fresh sample
+for the next BIOS. The replacement guest inherits the original operations
+table. Final exit and failed initialization still release host resources.
+
+Use [the two-boot check](../../../docs/j516c-desktop.md) with the retained
+disk. A stationary battery percentage alone cannot prove a live SMC.
+
 ## Windows 98 and Me profiles
 
 The default remains `--guest win95` with the 504 MiB disk. For [Glass9x staging](../../../tools/win9x/README.md), choose one of the following firmware builds. Use the same unpublished volatile J516c CSM test source as above. The public Mu tree alone lacks the required boot hooks. For both 98 and Me, install NASM and include the matching `roms/csm_bios.asm` and preassembled `AuroraCsmBiosRom.h` in the input CSM tree.

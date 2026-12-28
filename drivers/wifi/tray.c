@@ -66,20 +66,28 @@ static void publish(void) {
     present = Shell_NotifyIconA(NIM_ADD, &icon);
 }
 
-void tray_update(int level, int dbm) {
+/* Only signal strength and link state go into the tooltip (never SSID). */
+void tray_update_state(int level, int dbm, const char *state_tip) {
     char tip[64];
     if (level < 0 || level > WIFI_UNKNOWN) level = WIFI_UNKNOWN;
     if (!shapes[level]) shapes[level] = make_icon(level);
-    if (level == WIFI_OFF)
+    if (state_tip && state_tip[0]) {
+        lstrcpynA(tip, state_tip, (int)sizeof(tip));
+    } else if (level == WIFI_OFF) {
         lstrcpyA(tip, "Wi-Fi - Not connected");
-    else if (level == WIFI_UNKNOWN)
+    } else if (level == WIFI_UNKNOWN) {
         lstrcpyA(tip, "Wi-Fi - Signal unavailable");
-    else
+    } else {
         wsprintfA(tip, "Wi-Fi - Connected (%d/4 bars, %d dBm)", level, dbm);
+    }
     if (present && shapes[level] == icon.hIcon && !lstrcmpA(tip, icon.szTip)) return;
     icon.hIcon = shapes[level];
     lstrcpynA(icon.szTip, tip, 64);
     publish();
+}
+
+void tray_update(int level, int dbm) {
+    tray_update_state(level, dbm, NULL);
 }
 
 void tray_start(HWND window) {
@@ -102,8 +110,12 @@ void tray_stop(void) {
     int i;
     if (present) Shell_NotifyIconA(NIM_DELETE, &icon);
     present = 0;
-    for (i = 0; i <= WIFI_UNKNOWN; ++i)
-        if (shapes[i]) DestroyIcon(shapes[i]);
+    for (i = 0; i <= WIFI_UNKNOWN; ++i) {
+        if (shapes[i]) {
+            DestroyIcon(shapes[i]);
+            shapes[i] = NULL;
+        }
+    }
 }
 
 int tray_message(HWND window, UINT message, LPARAM event) {
@@ -113,7 +125,8 @@ int tray_message(HWND window, UINT message, LPARAM event) {
         return 1;
     }
     if (message == WM_WIFI_SHOW ||
-        (message == WM_WIFI_ICON && event == WM_LBUTTONUP)) {
+        (message == WM_WIFI_ICON &&
+         (event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK))) {
         ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(window);
         return 1;

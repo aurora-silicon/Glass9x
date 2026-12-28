@@ -14,7 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 START = 63 * 512
 VERSIONS = {(0, 1111): "95osr2", (10, 1998): "98", (10, 2222): "98se", (90, 3000): "me"}
-FILES = ("G9START.EXE", "G9XBUS.EXE", "G9XWIFI.EXE", "G9XAPM.EXE", "G9XSMC.EXE",
+FILES = ("G9START.EXE", "G9XBUS.EXE", "G9XUSB.EXE", "G9XWIFI.EXE", "G9XAPM.EXE", "G9XSMC.EXE",
          "G9XSCRL.EXE", "G9XDISP.EXE", "G9XSTOR.EXE", "G9XINPT.EXE", "G9XIDE.COM", "G9XPCI.COM", "G9XAPM.COM")
 
 
@@ -160,6 +160,14 @@ def stage(disk, args):
     prior = {}
     if args.previous:
         receipt = json.loads(args.previous.read_text())
+        # Receipts predating multi-board support were exclusively J516c.
+        prior_device = receipt.get("device")
+        if "device" not in receipt:
+            check(args.device["target"] == "j516c", "legacy receipt requires J516c")
+        else:
+            check(isinstance(prior_device, dict) and all(
+                prior_device.get(k) == args.device[k] for k in ("target", "soc", "board_id", "model")
+            ), "staging receipt belongs to a different device")
         check(b"G9X" in top and receipt["disk_mib"] == size, "wrong staging receipt")
         prior = {name: digest for name, digest in receipt["files"].items()
                  if name.startswith("G9X/")}
@@ -204,7 +212,7 @@ def stage(disk, args):
         present = b"OEMINFO.INI" in names(system)
         if not present or (guest in ("98se", "me") and
                            read(info) == b"[Support Information]\r\n\r\n"):
-            oem = (ROOT / "tools/j516c/oeminfo.ini").read_text(encoding="ascii")
+            oem = (ROOT / "tools" / args.device["target"] / "oeminfo.ini").read_text(encoding="ascii")
             oem = oem.replace("Windows 95 OSR2", {"98": "Windows 98", "98se": "Windows 98 SE",
                               "me": "Windows Me", "95osr2": "Windows 95 OSR2"}[guest])
             write(info, oem.replace("\n", "\r\n").encode("ascii") + b"\x1a", present)
@@ -217,12 +225,14 @@ def stage(disk, args):
         write("G9X/" + name, data, "G9X/" + name in prior)
     with disk.open("rb") as f:
         layout(f)
-    return dict(profile=guest, disk_mib=size, files=files,
+    return dict(profile=guest, device=args.device, disk_mib=size, files=files,
                 startup="manual" if args.setup or args.manual else "WIN.INI")
 
 
 def main():
+    from devices import require_backend, resolve, selection
     parser = argparse.ArgumentParser(description=__doc__)
+    selection(parser)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group()
@@ -234,6 +244,11 @@ def main():
     parser.add_argument("--vga-palette", action="store_true",
                         help="disable the boot logo and repair Mode 12h colors on AuroraCsm")
     args = parser.parse_args()
+    try:
+        args.device = resolve(args, legacy=True)
+        require_backend(args.device, "desktop")
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.vga_palette and args.setup:
         parser.error("--vga-palette requires a Windows installation")
     if args.previous and args.setup:
