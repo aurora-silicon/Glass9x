@@ -8,9 +8,10 @@
  */
 
 #define G9D3D_COORD_LIMIT    8191.0f
-#define G9D3D_CLIP_MAX_VERTS 12u
-#define G9D3D_SCR_MAX_VERTS  16u
+#define G9D3D_CLIP_MAX_VERTS 20u
+#define G9D3D_SCR_MAX_VERTS  24u
 #define G9D3D_W_MIN          1.0e-30f
+#define G9D3D_MAX_CLIPPLANES 6u
 
 typedef struct G9D3DFvfLayout {
     DWORD stride;
@@ -22,7 +23,7 @@ typedef struct G9D3DFvfLayout {
     DWORD diffuse_off;
     DWORD has_specular;
     DWORD specular_off;
-    DWORD has_uv;
+    DWORD tex_count;
     DWORD uv_off;
 } G9D3DFvfLayout;
 
@@ -31,6 +32,9 @@ typedef struct G9D3DClipVert {
     float y;
     float z;
     float w;
+    float wx;
+    float wy;
+    float wz;
     float a;
     float r;
     float g;
@@ -117,6 +121,9 @@ static void g9d3d_copy_clip_vert(G9D3DClipVert *dst, const G9D3DClipVert *src) {
     dst->y = src->y;
     dst->z = src->z;
     dst->w = src->w;
+    dst->wx = src->wx;
+    dst->wy = src->wy;
+    dst->wz = src->wz;
     dst->a = src->a;
     dst->r = src->r;
     dst->g = src->g;
@@ -124,6 +131,26 @@ static void g9d3d_copy_clip_vert(G9D3DClipVert *dst, const G9D3DClipVert *src) {
     dst->fog = src->fog;
     dst->tu = src->tu;
     dst->tv = src->tv;
+}
+
+static double g9d3d_sqrt(double x) {
+#if defined(__i386__)
+    double result;
+    __asm__("fsqrt" : "=t"(result) : "0"(x));
+    return result;
+#else
+    return __builtin_sqrt(x);
+#endif
+}
+
+static double g9d3d_cos(double x) {
+#if defined(__i386__)
+    double result;
+    __asm__("fcos" : "=t"(result) : "0"(x));
+    return result;
+#else
+    return __builtin_cos(x);
+#endif
 }
 
 static void g9d3d_copy_screen_vert(G9D3DScreenVert *dst, const G9D3DScreenVert *src) {
@@ -234,6 +261,32 @@ static void g9d3d_mat_transform_xyz(
     out[3] = (float)(dx * (double)m->_14 + dy * (double)m->_24 + dz * (double)m->_34 + (double)m->_44);
 }
 
+static int g9d3d_mat_inv_transpose_3x3(double out[3][3], const D3DMATRIX *m) {
+    double a = m->_11, b = m->_12, c = m->_13;
+    double d = m->_21, e = m->_22, f = m->_23;
+    double g = m->_31, h = m->_32, i = m->_33;
+    /* Cofactors / det give the inverse transpose for a row-vector normal. */
+    double co[3][3] = {
+        { e * i - f * h, f * g - d * i, d * h - e * g },
+        { c * h - b * i, a * i - c * g, b * g - a * h },
+        { b * f - c * e, c * d - a * f, a * e - b * d }
+    };
+    double det = a * co[0][0] + b * co[0][1] + c * co[0][2];
+    unsigned r, k;
+    if (!det || !g9d3d_float_is_finite((float)det)) {
+        return 0;
+    }
+    for (r = 0u; r < 3u; ++r) {
+        for (k = 0u; k < 3u; ++k) {
+            out[r][k] = co[r][k] / det;
+            if (!g9d3d_float_is_finite((float)out[r][k])) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 /* =========================================================================
  * Flexible Vertex Format (FVF) decoder
  * ========================================================================= */
@@ -268,10 +321,7 @@ static int g9d3d_decode_fvf(DWORD fvf, int is_strided, G9D3DFvfLayout *out) {
         }
         off = 12u;
     }
-    /* Stage 0 reads only textureCoords[0]. A strided FVF can describe
-     * a second, unused stream without changing the address of stream 0. */
-    if (is_strided && tex_count == 2u) tex_count = 1u;
-    if (tex_count > 1u || tex_fmt_bits != 0u) {
+    if (tex_count > 8u || tex_fmt_bits != 0u) {
         return 0;
     }
 
@@ -283,7 +333,7 @@ static int g9d3d_decode_fvf(DWORD fvf, int is_strided, G9D3DFvfLayout *out) {
     out->diffuse_off = 0u;
     out->has_specular = 0u;
     out->specular_off = 0u;
-    out->has_uv = 0u;
+    out->tex_count = tex_count;
     out->uv_off = 0u;
 
     if ((fvf & (DWORD)D3DFVF_NORMAL) != 0u) {
@@ -305,10 +355,9 @@ static int g9d3d_decode_fvf(DWORD fvf, int is_strided, G9D3DFvfLayout *out) {
         out->specular_off = off;
         off += 4u;
     }
-    if (tex_count == 1u) {
-        out->has_uv = 1u;
+    if (tex_count > 0u) {
         out->uv_off = off;
-        off += 8u;
+        off += tex_count * 8u;
     }
     out->stride = off;
     return 1;
@@ -351,6 +400,9 @@ static void g9d3d_lerp_clip_vert(
     out->y  = (float)((double)a->y  + ((double)b->y  - (double)a->y)  * t);
     out->z  = (float)((double)a->z  + ((double)b->z  - (double)a->z)  * t);
     out->w  = (float)((double)a->w  + ((double)b->w  - (double)a->w)  * t);
+    out->wx = (float)((double)a->wx + ((double)b->wx - (double)a->wx) * t);
+    out->wy = (float)((double)a->wy + ((double)b->wy - (double)a->wy) * t);
+    out->wz = (float)((double)a->wz + ((double)b->wz - (double)a->wz) * t);
     out->a  = (float)((double)a->a  + ((double)b->a  - (double)a->a)  * t);
     out->r  = (float)((double)a->r  + ((double)b->r  - (double)a->r)  * t);
     out->g  = (float)((double)a->g  + ((double)b->g  - (double)a->g)  * t);
@@ -358,6 +410,52 @@ static void g9d3d_lerp_clip_vert(
     out->fog = (float)(a->fog + ((double)b->fog - a->fog) * t);
     out->tu = (float)((double)a->tu + ((double)b->tu - (double)a->tu) * t);
     out->tv = (float)((double)a->tv + ((double)b->tv - (double)a->tv) * t);
+}
+
+static DWORD g9d3d_clip_poly_user_plane(
+    const G9D3DClipVert *in,
+    DWORD in_count,
+    G9D3DClipVert *out,
+    const float plane[4])
+{
+    DWORD out_count = 0u;
+    DWORD i;
+
+    if (in_count < 3u) {
+        return 0u;
+    }
+    for (i = 0u; i < in_count; ++i) {
+        const G9D3DClipVert *a = &in[i];
+        const G9D3DClipVert *b = &in[(i + 1u < in_count) ? (i + 1u) : 0u];
+        double da = (double)plane[0] * (double)a->wx + (double)plane[1] * (double)a->wy +
+                    (double)plane[2] * (double)a->wz + (double)plane[3];
+        double db = (double)plane[0] * (double)b->wx + (double)plane[1] * (double)b->wy +
+                    (double)plane[2] * (double)b->wz + (double)plane[3];
+        int in_a = (da >= 0.0);
+        int in_b = (db >= 0.0);
+
+        if (in_a && in_b) {
+            if (out_count < G9D3D_CLIP_MAX_VERTS) {
+                g9d3d_copy_clip_vert(&out[out_count++], b);
+            }
+        } else if (in_a && !in_b) {
+            if (da > 0.0 && out_count < G9D3D_CLIP_MAX_VERTS) {
+                double denom = da - db;
+                double t = (denom > 0.0) ? g9d3d_clamp01d(da / denom) : 0.0;
+                g9d3d_lerp_clip_vert(&out[out_count++], a, b, t);
+            }
+        } else if (!in_a && in_b) {
+            if (db > 0.0 && out_count < G9D3D_CLIP_MAX_VERTS) {
+                double denom = db - da;
+                double t = (denom > 0.0) ? g9d3d_clamp01d(db / denom) : 0.0;
+                g9d3d_lerp_clip_vert(&out[out_count++], b, a, t);
+            }
+            if (out_count < G9D3D_CLIP_MAX_VERTS) {
+                g9d3d_copy_clip_vert(&out[out_count++], b);
+            }
+        }
+    }
+    return out_count;
 }
 
 static DWORD g9d3d_clip_poly_plane(
@@ -410,12 +508,23 @@ static DWORD g9d3d_clip_polygon_frustum(
     G9D3DClipVert *buf_a,
     G9D3DClipVert *buf_b,
     DWORD count,
+    DWORD user_mask,
+    const float user_planes[G9D3D_MAX_CLIPPLANES][4],
     const G9D3DClipVert **out_ptr)
 {
     G9D3DClipVert *in_p = buf_a;
     G9D3DClipVert *out_p = buf_b;
     DWORD plane;
 
+    for (plane = 0u; plane < G9D3D_MAX_CLIPPLANES && count >= 3u; ++plane) {
+        if ((user_mask & (1u << plane)) != 0u) {
+            G9D3DClipVert *tmp;
+            count = g9d3d_clip_poly_user_plane(in_p, count, out_p, user_planes[plane]);
+            tmp = in_p;
+            in_p = out_p;
+            out_p = tmp;
+        }
+    }
     for (plane = 0u; plane < 6u && count >= 3u; ++plane) {
         G9D3DClipVert *tmp;
         count = g9d3d_clip_poly_plane(in_p, count, out_p, plane);

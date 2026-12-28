@@ -133,3 +133,123 @@ alpha blending, and standard GDI pixel-format interop in `g9xgl.c` against
       `make -C drivers/graphics/gl clean verify` to enforce PE32 subsystem 4.0,
       non-zero `BaseOfData`, exact DLL import allowlists, undecorated exports,
       zero port I/O in `G9XGL.DLL`, and i486-only instructions.
+
+## 5. OpenGL 1.1 Compatibility Pass Failure Modes (Pre-Implementation)
+
+Written before adding the remaining 154 OpenGL 1.1 entry points, pixel transfer,
+1D/proxy/copy textures, evaluators, selection/feedback, display lists, user clip
+planes, color material, texture matrix/TexGen, color mask, polygon mode/offset,
+logic ops, and post-texture hardware fog.
+
+12. **Typed overload normalization & integer-overflow errors**:
+    - Signed integer `glColor*` / `glNormal*` (`GLbyte`, `GLshort`, `GLint`)
+      must normalize via Khronos Table 2.6 `(2*c + 1) / (2^b - 1)` in `double`
+      precision; computing `2*c + 1` in 32-bit `int` overflows on `GL_INT`.
+    - Unsigned 32-bit `GLuint` -> `double` casts on i486 freestanding builds
+      can emit libgcc conversion helpers if not split into signed 32-bit x87
+      loads.
+    - *Mitigation*: Reuse `g9gl_arr_u32_to_double()` and exact `double`
+      normalization matching `arrays.h`.
+
+13. **Breaking existing 239-draw trace counts, packet flags, or `GLTEST`/`GLGAME`/`GLDEMO` invariants**:
+    - `GLTEST` asserts `states[10:13] == [256, 256, 512]` (fast `g9_blit`
+      `G9_FILL_RECT`/`G9_COPY_RECT` on `glBitmap`/`glDrawPixels`) and untextured
+      fog readback; `GLGAME` expects 32 draws and `summary pass=270 fail=0`;
+      `GLDEMO` expects 1 draw (`G9_DRAW`) and fail-closed `GL_STENCIL_TEST` /
+      `GL_STENCIL_BUFFER_BIT`.
+    - *Mitigation*: Keep untextured fog per-vertex and enable hardware `G9_FOG`
+      (`G9_DRAW_FX`) only when `GL_FOG` and `G9_TEX` are both active; keep
+      `glBitmap`/`glDrawPixels` on `g9_blit` when simple default state holds;
+      keep `GL_STENCIL_TEST` and `GL_STENCIL_BUFFER_BIT` returning
+      `GL_INVALID_OPERATION` (since `GL_STENCIL_BITS == 0`); keep `GLGAME.EXE`
+      default execution untouched and put new compatibility E2E checks behind an
+      opt-in `/compat` switch.
+
+14. **Pixel store, pixel transfer, pixel maps, and pixel zoom bugs**:
+    - Ignoring `ROW_LENGTH`, `SKIP_PIXELS`, `SKIP_ROWS`, `LSB_FIRST`, or
+      `SWAP_BYTES` breaks sub-rectangle texture uploads (e.g. dynamic lightmap
+      updates) and partial readback.
+    - Overlapping `glCopyPixels` source/destination corrupts copied pixels if
+      read/written row-by-row in place.
+    - Non-power-of-two pixel map sizes for `I_TO_*` / `S_TO_S` or negative
+      `mapsize` / `mapsize > GL_MAX_PIXEL_MAP_TABLE` must record
+      `GL_INVALID_VALUE` without mutating existing maps.
+    - *Mitigation*: Centralize pixel pack/unpack/transfer in `pixel_transfer.h`,
+      buffer `glCopyPixels` reads in a temporary `GlobalAlloc` block before
+      writing, preserve fast paths when default store/transfer/zoom apply, and
+      validate all map sizes and enums before mutation.
+
+15. **User clip planes, TexGen, and `GL_TEXTURE` matrix transform bugs**:
+    - `glClipPlane` and `GL_EYE_PLANE` in `glTexGen*v` must multiply the input
+      plane equation by `M^-1` (row-vector `eq * M^-1`, equivalent to
+      `(M^-1)^T * eq`) at specification time in `double` precision, NOT at draw
+      time.
+    - Clipping polygons with `count >= 4` vertices after frustum/user-plane
+      clipping can spuriously cull valid polygons if face area uses only the
+      first 3 vertices.
+    - *Mitigation*: Invert the full 4x4 `GL_MODELVIEW` matrix in `double`
+      precision for plane equations, carry eye-space `(ex, ey, ez, ew)` through
+      clipping when user planes are active, clip triangles/lines/points/
+      `glRasterPos*` against enabled planes, and compute face culling area over
+      the entire clipped polygon.
+
+16. **`GL_COLOR_MATERIAL` ordering & vertex array desynchronization**:
+    - Computing `GL_COLOR_MATERIAL` only inside `light_vertex()` violates
+      OpenGL 1.1 when `glMaterial*` overrides a tracked material after `glColor*`
+      or when `glDisable(GL_COLOR_MATERIAL)` keeps the last tracked color.
+    - *Mitigation*: Sync tracked material parameter(s) immediately on
+      `glColor*`, `glEnable(GL_COLOR_MATERIAL)`, `glColorMaterial` (when
+      enabled), and `g9gl_arr_transfer_element` color-array transfers.
+
+17. **`glColorMask`, `glDrawBuffer(GL_NONE)`, `glLogicOp`, and `glPolygonMode` hazards**:
+    - `glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE)` (Z-prepass) must
+      still update the depth buffer while preserving framebuffer RGB bit-for-bit.
+    - Partial RGB `glColorMask` or non-`GL_COPY` `GL_COLOR_LOGIC_OP` must not
+      silently corrupt uncovered pixels or claim success on combinations with
+      depth/alpha testing that cannot be verified without depth readback.
+    - `glPolygonMode(..., GL_LINE | GL_POINT)` must respect `glEdgeFlag` so
+      internal quad/polygon triangulation diagonals are omitted.
+    - *Mitigation*: Route all-false RGB mask without alpha test via `G9_BLEND`
+      `alpha=0`; handle partial RGB mask via bounding-box snapshot/restore;
+      handle `GL_COLOR_LOGIC_OP` faithfully for `GL_COPY`/`GL_NOOP` everywhere
+      and all 16 bitwise ops on non-depth/alpha-tested draws (failing closed
+      with `GL_INVALID_OPERATION` on unsupported bitwise+depth/alpha mixes);
+      track per-edge flags through quad/polygon decomposition.
+
+18. **Display list leaks, recursion, and compile-time dereference bugs**:
+    - Recursive `glCallList` cycles can overflow the stack; unfreed list buffers
+      leak memory on context deletion; compiling `glDrawArrays`/`glDrawElements`/
+      `glTexImage*`/`glBitmap`/`glPolygonStipple` without copying client memory
+      at compile time reads dangling pointers at call time.
+    - *Mitigation*: Enforce `GL_MAX_LIST_NESTING = 64` and a 16 MiB list memory
+      cap, copy client pixel/bitmap/stipple data and dereference vertex arrays
+      at compile time, replace existing list contents atomically at `glEndList`,
+      and free all list buffers in `wglDeleteContext` and `DLL_PROCESS_DETACH`.
+
+19. **Evaluators, Selection/Feedback, `GL_LINE_LOOP` arrays, and UV repeat precision**:
+    - Evaluators must validate `u1 != u2`, `v1 != v2`, `order in [1, 8]`,
+      `stride >= k` without corrupting maps; `GL_AUTO_NORMAL` must guard zero
+      cross-product length.
+    - Selection/feedback must not submit GPU commands and must flush pending
+      hit records on name-stack changes and `glRenderMode` exit, returning `-1`
+      on overflow.
+    - `glDrawArrays` / `glDrawElements` must reset line stipple and close
+      `GL_LINE_LOOP` segments identically to `glBegin`/`glEnd`.
+    - `normalize_tri_uv_axis` rounding `mid` can pick a shift off by 1 when
+      range crosses near `[-32, 32]`; `GL_REPEAT` spans `> 64` drop triangles
+      unless subdivided.
+    - *Mitigation*: Use exact `ceil(hi - 32) <= floor(lo + 32)` shift selection
+      and bounded midpoint subdivision (depth `<= 4`) for wide `GL_REPEAT` UVs.
+
+20. **Honest fail-closed handling for truly absent hardware buffers**:
+    - Context pixel format has `GL_ALPHA_BITS = 0`, `GL_STENCIL_BITS = 0`,
+      `GL_ACCUM_*_BITS = 0`, single texture stage, no depth readback port, no
+      trilinear filtering, and no anti-aliased smoothing.
+    - *Mitigation*: Keep `glAccum` -> `GL_INVALID_OPERATION` (exact GL 1.1
+      Section 4.2.4 when no accum buffer exists), keep `glEnable(GL_STENCIL_TEST)`
+      / `glClear(GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT)` ->
+      `GL_INVALID_OPERATION`, keep `GL_DEPTH_COMPONENT`/`GL_STENCIL_INDEX`
+      `glReadPixels` and `GL_DEPTH`/`GL_STENCIL` `glCopyPixels` ->
+      `GL_INVALID_OPERATION`, keep trilinear filters and `GL_DECAL`/`GL_BLEND`
+      texenv -> `GL_INVALID_OPERATION`, and keep `GL_*_SMOOTH` ->
+      `GL_INVALID_OPERATION`.

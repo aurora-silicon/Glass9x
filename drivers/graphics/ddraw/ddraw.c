@@ -21,14 +21,17 @@
 #include "../g9xgpu.h"
 #include "../rgb565.h"
 
-#define G9DD_MAX_FRAME_W     1280u
-#define G9DD_MAX_FRAME_H      800u
-#define G9DD_MAX_OFFSCREEN_W 2048u
-#define G9DD_MAX_OFFSCREEN_H 2048u
-#define G9DD_MAX_TEX_W        256u
-#define G9DD_MAX_TEX_H        256u
-#define G9DD_BLIT_TILE        256u
-#define G9DD_VIDMEM_TOTAL    (G9DD_MAX_FRAME_W * G9DD_MAX_FRAME_H * 4u)
+#define G9DD_MAX_FRAME_W      1280u
+#define G9DD_MAX_FRAME_H       800u
+#define G9DD_MAX_OFFSCREEN_W  2048u
+#define G9DD_MAX_OFFSCREEN_H  2048u
+#define G9DD_MAX_TEX_W         256u
+#define G9DD_MAX_TEX_H         256u
+#define G9DD_BLIT_TILE         256u
+#define G9DD_MAX_BACKBUFFERS     3u
+#define G9DD_MAX_FLIP_CHAIN   (1u + G9DD_MAX_BACKBUFFERS)
+#define G9DD_VIDMEM_TOTAL     (16u * 1024u * 1024u)
+#define G9DD_ZBUF_VIDMEM      (G9D3D_MAX_WIDTH * G9D3D_MAX_HEIGHT * 2u)
 
 #define G9DD_MAGIC_DD    0x47394444u
 #define G9DD_MAGIC_SURF  0x47394453u
@@ -70,6 +73,14 @@ typedef struct G9DirectDraw7 G9DirectDraw7;
 typedef struct G9DDSurface7 G9DDSurface7;
 typedef struct G9DDClipper G9DDClipper;
 typedef struct G9DDD3DDevice7 G9DDD3DDevice7;
+typedef struct G9DDSubclass G9DDSubclass;
+
+struct G9DDSubclass {
+    HWND hwnd;
+    WNDPROC orig_proc;
+    G9DirectDraw7 *dd;
+    G9DDSubclass *next;
+};
 
 struct G9DDClipper {
     IDirectDrawClipper iface;
@@ -94,10 +105,16 @@ struct G9DDSurface7 {
     DDSCAPS2 caps;
     DDPIXELFORMAT pf;
     DWORD texture_stage; /* placement hint plus one, or zero if absent */
+    DWORD lost;
     DWORD is_primary;
     DWORD is_backbuffer;
+    DWORD primary_had_mode;
+    DWORD backbuffer_count;
+    DWORD gdi_surface_idx;
+    DWORD flip_index;
     DWORD has_gpu_content;
     DWORD staging_valid;
+    DWORD staging_dirty;
     DWORD locked;
     HDC texture_dc;
     HBITMAP bitmap;
@@ -107,9 +124,12 @@ struct G9DDSurface7 {
     RECT lock_rect;
     DWORD lock_flags;
     DWORD *pixels;          /* offscreen / backbuffer / texture pixel buffer */
-    DWORD *staging;         /* primary Lock & offscreen-D3D backing buffer */
+    DWORD *staging;         /* primary Lock & flip front backing buffer */
     G9DDClipper *clipper;
-    G9DDSurface7 *backbuffer;
+    G9DDSurface7 *flip_primary;                 /* weak back-pointer on backbuffers */
+    G9DDSurface7 *flip_chain[G9DD_MAX_FLIP_CHAIN]; /* on primary: [0]=self, [1..n]=strong */
+    G9DDSurface7 *mip_next;      /* strong, one-way edge to the next smaller level */
+    DWORD mip_count;             /* levels remaining including this surface */
     G9DDSurface7 *depth;         /* strong reference from render target */
     G9DDSurface7 *depth_target;  /* weak, cleared before releasing depth */
     G9DDSurface7 *next;
@@ -137,12 +157,35 @@ struct G9DirectDraw7 {
     DWORD magic;
     volatile LONG refcount;
     HWND hwnd;
+    HWND focus_hwnd;
+    HWND owned_device_hwnd;
+    HWND subclassed_hwnd;
     DWORD coop_flags;
     DWORD coop_set;
     DWORD mode_w;
     DWORD mode_h;
+    DWORD mode_refresh;
     DWORD mode_set;
+    DWORD cds_changed;
+    DWORD cds_wanted;
+    DWORD in_cds;
+    DWORD in_wnd_change;
+    DWORD saved_wnd_valid;
+    HWND saved_wnd_hwnd;
+    LONG saved_wnd_style;
+    LONG saved_wnd_exstyle;
+    RECT saved_wnd_rect;
+    DWORD focus_lost;
+    DWORD focus_observed;
+    DWORD wrong_mode;
+    DWORD gdi_flipped;
+    DWORD desktop_w;
+    DWORD desktop_h;
+    DWORD desktop_bpp;
     DWORD gpu_owner;
+    DWORD gpu_thread;
+    DWORD gpu_release_pending;
+    DWORD d3d_gpu_suspended;
     G9DDSurface7 *primary;
     G9DDD3DDevice7 *active_d3d;
     HMODULE hmod_d3d;
@@ -159,7 +202,10 @@ static G9DirectDraw7 *g_live_dds;
 static G9DDSurface7 *g_live_surfaces;
 static G9DDClipper *g_live_clippers;
 static G9DDD3DDevice7 *g_live_d3ddevs;
+static G9DDSubclass *g_subclasses;
 static G9DirectDraw7 *g_gpu_dd;
+static G9DirectDraw7 *g_excl_dd;
+static HINSTANCE g_ddraw_hinst;
 
 static const IDirectDraw2Vtbl g_dd2_vtbl;
 static const GUID g_iid_idirectdraw2 = {
@@ -231,6 +277,7 @@ static int guid_equal(const GUID *a, const GUID *b) {
  * InterlockedIncrement/InterlockedDecrement quirk where only sign is guaranteed.
  */
 static ULONG atomic_add_u32(volatile LONG *ptr, LONG delta) {
+#if defined(__i386__)
     LONG old_val = delta;
     __asm__ __volatile__(
         "lock xaddl %0, %1"
@@ -239,6 +286,39 @@ static ULONG atomic_add_u32(volatile LONG *ptr, LONG delta) {
         : "memory", "cc"
     );
     return (ULONG)(old_val + delta);
+#else
+    return (ULONG)__sync_add_and_fetch(ptr, delta);
+#endif
+}
+
+static WNDPROC dd_set_wndproc(HWND hwnd, WNDPROC proc) {
+#ifdef G9DD_HOST_E2E
+    return g9host_set_wndproc(hwnd, proc);
+#else
+    return (WNDPROC)(UINT_PTR)SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)(UINT_PTR)proc);
+#endif
+}
+
+static WNDPROC dd_get_wndproc(HWND hwnd) {
+#ifdef G9DD_HOST_E2E
+    return g9host_get_wndproc(hwnd);
+#else
+    return (WNDPROC)(UINT_PTR)GetWindowLongA(hwnd, GWL_WNDPROC);
+#endif
+}
+
+static DWORD get_desktop_bpp(void) {
+    HDC hdc = GetDC(NULL);
+    DWORD bpp = 32u;
+    if (hdc != NULL) {
+        int bits = GetDeviceCaps(hdc, BITSPIXEL);
+        int planes = GetDeviceCaps(hdc, PLANES);
+        ReleaseDC(NULL, hdc);
+        if (bits > 0 && planes > 0) {
+            bpp = (DWORD)(bits * planes);
+        }
+    }
+    return bpp;
 }
 
 static DWORD opaque_xrgb(DWORD color) {
@@ -338,15 +418,19 @@ static void fill_surface_desc(const G9DDSurface7 *surf, DDSURFACEDESC2 *desc) {
     desc->dwFlags = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_PIXELFORMAT;
     desc->dwWidth = surf->w;
     desc->dwHeight = surf->h;
+    if (surf->mip_count) {
+        desc->dwFlags |= DDSD_MIPMAPCOUNT;
+        desc->dwMipMapCount = surf->mip_count;
+    }
     if (surf->texture_stage) {
         desc->dwFlags |= DDSD_TEXTURESTAGE;
         desc->dwTextureStage = surf->texture_stage - 1u;
     }
     desc->lPitch = g9_is565(&surf->pf) ? (LONG)((surf->w*2u+3u)&~3u) :
         (LONG)(surf->w * ((surf->caps.dwCaps & DDSCAPS_ZBUFFER) ? 2u : 4u));
-    if (surf->backbuffer != NULL) {
+    if (surf->is_primary && surf->backbuffer_count > 0u) {
         desc->dwFlags |= DDSD_BACKBUFFERCOUNT;
-        desc->dwBackBufferCount = 1u;
+        desc->dwBackBufferCount = surf->backbuffer_count;
     }
     copy_bytes(&desc->ddpfPixelFormat, &surf->pf, (DWORD)sizeof(DDPIXELFORMAT));
     copy_bytes(&desc->ddsCaps, &surf->caps, (DWORD)sizeof(DDSCAPS2));
@@ -542,13 +626,14 @@ static int ensure_d3d_module(G9DirectDraw7 *dd) {
 
 static int primary_owns_direct_gpu(const G9DDSurface7 *surf) {
     const G9DirectDraw7 *dd = surf->dd;
-    if (!surf->is_primary) {
+    if (!surf->is_primary || surf->lost != 0u) {
         return 0;
     }
-    if (dd->gpu_owner == G9DD_GPU_PRIMARY) {
+    if (dd->gpu_owner == G9DD_GPU_PRIMARY && dd->gpu_release_pending == 0u) {
         return 1;
     }
-    if (dd->gpu_owner == G9DD_GPU_D3D && dd->active_d3d != NULL &&
+    if (dd->gpu_owner == G9DD_GPU_D3D && dd->d3d_gpu_suspended == 0u &&
+        dd->gpu_release_pending == 0u && dd->active_d3d != NULL &&
         dd->active_d3d->target == surf) {
         return 1;
     }
@@ -557,14 +642,21 @@ static int primary_owns_direct_gpu(const G9DDSurface7 *surf) {
 
 static int primary_uses_staging(const G9DDSurface7 *surf) {
     const G9DirectDraw7 *dd = surf->dd;
-    if (!surf->is_primary || surf->staging == NULL) {
+    if (!surf->is_primary || surf->staging == NULL || surf->lost != 0u) {
         return 0;
     }
     if (dd->gpu_owner == G9DD_GPU_NONE) {
         return surf->staging_valid != 0u;
     }
-    return dd->gpu_owner == G9DD_GPU_D3D && dd->active_d3d != NULL &&
-           dd->active_d3d->target != surf;
+    if (dd->gpu_owner == G9DD_GPU_D3D && dd->active_d3d != NULL) {
+        if (dd->active_d3d->target != surf) {
+            return 1;
+        }
+        if (dd->d3d_gpu_suspended != 0u && dd->gdi_flipped != 0u) {
+            return surf->staging_valid != 0u;
+        }
+    }
+    return 0;
 }
 
 static int primary_blocked_by_scene(const G9DDSurface7 *surf) {
@@ -579,6 +671,7 @@ static int primary_blocked_by_scene(const G9DDSurface7 *surf) {
 static int surf_is_active_offscreen_d3d(const G9DDSurface7 *surf) {
     const G9DirectDraw7 *dd = surf->dd;
     return (!surf->is_primary && dd->gpu_owner == G9DD_GPU_D3D &&
+            dd->d3d_gpu_suspended == 0u &&
             dd->active_d3d != NULL && dd->active_d3d->target == surf) ? 1 : 0;
 }
 
@@ -708,11 +801,607 @@ static HRESULT yield_windowed_primary(G9DirectDraw7 *owner) {
         return DDERR_GENERIC;
     }
     primary->staging_valid = 1u;
+    primary->staging_dirty = 0u;
     primary->has_gpu_content = 0u;
     g9_end();
     owner->gpu_owner = G9DD_GPU_NONE;
+    owner->gpu_thread = 0u;
+    owner->gpu_release_pending = 0u;
     g_gpu_dd = NULL;
     return DD_OK;
+}
+
+/* =========================================================================
+ * Fullscreen mode, window state, focus loss, subclassing & recovery helpers
+ * ========================================================================= */
+
+static int dd_is_exclusive(const G9DirectDraw7 *dd) {
+    return ((dd->coop_flags & (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) ==
+            (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) ? 1 : 0;
+}
+
+static HWND dd_effective_focus_hwnd(const G9DirectDraw7 *dd) {
+    return (dd->focus_hwnd != NULL) ? dd->focus_hwnd : dd->hwnd;
+}
+
+static void dd_mark_vidmem_surfaces_lost(G9DirectDraw7 *dd) {
+    G9DDSurface7 *cur;
+    for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+        if (cur->dd == dd && (cur->caps.dwCaps & DDSCAPS_VIDEOMEMORY) != 0u) {
+            cur->lost = 1u;
+            cur->has_gpu_content = 0u;
+            cur->staging_dirty = 0u;
+        }
+    }
+}
+
+static void dd_suspend_gpu(G9DirectDraw7 *dd) {
+    if (dd->gpu_owner == G9DD_GPU_PRIMARY) {
+        if (dd->gpu_thread == 0u || GetCurrentThreadId() == dd->gpu_thread) {
+            g9_end();
+            dd->gpu_owner = G9DD_GPU_NONE;
+            dd->gpu_thread = 0u;
+            dd->gpu_release_pending = 0u;
+            if (g_gpu_dd == dd) {
+                g_gpu_dd = NULL;
+            }
+        } else {
+            dd->gpu_release_pending = 1u;
+        }
+    } else if (dd->gpu_owner == G9DD_GPU_D3D && dd->d3d_gpu_suspended == 0u) {
+        if (dd->gpu_thread == 0u || GetCurrentThreadId() == dd->gpu_thread) {
+            g9_end();
+            dd->d3d_gpu_suspended = 1u;
+            dd->gpu_thread = 0u;
+            dd->gpu_release_pending = 0u;
+            if (g_gpu_dd == dd) {
+                g_gpu_dd = NULL;
+            }
+        } else {
+            dd->gpu_release_pending = 1u;
+        }
+    }
+}
+
+static HRESULT dd_resume_d3d_gpu(G9DirectDraw7 *dd) {
+    G9DDD3DDevice7 *dev = dd->active_d3d;
+    IDirectDrawSurface7 *bound_tex = NULL;
+
+    if (dev == NULL || dd->d3d_gpu_suspended == 0u) {
+        return DD_OK;
+    }
+    if (g_gpu_dd != NULL && g_gpu_dd != dd) {
+        HRESULT hr = yield_windowed_primary(g_gpu_dd);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    if (!g9_begin((unsigned)dev->target->w, (unsigned)dev->target->h)) {
+        return DDERR_NODIRECTDRAWHW;
+    }
+    dd->d3d_gpu_suspended = 0u;
+    dd->gpu_owner = G9DD_GPU_D3D;
+    dd->gpu_thread = GetCurrentThreadId();
+    dd->gpu_release_pending = 0u;
+    g_gpu_dd = dd;
+
+    /* G9_OPEN clears the single firmware texture slot; re-upload if bound. */
+    if (dev->inner != NULL &&
+        SUCCEEDED(IDirect3DDevice7_GetTexture(dev->inner, 0u, &bound_tex)) &&
+        bound_tex != NULL) {
+        (void)IDirect3DDevice7_SetTexture(dev->inner, 0u, bound_tex);
+        IDirectDrawSurface7_Release(bound_tex);
+    }
+    return DD_OK;
+}
+
+static void dd_try_cds_mode(G9DirectDraw7 *dd, DWORD w, DWORD h, DWORD bpp, DWORD refresh) {
+    DEVMODEA dm;
+    int cur_w, cur_h;
+    DWORD cur_bpp;
+
+    if (dd->hwnd == NULL || !IsWindow(dd->hwnd) || !IsWindowVisible(dd->hwnd)) {
+        dd->cds_wanted = 1u;
+        return;
+    }
+    cur_w = GetSystemMetrics(SM_CXSCREEN);
+    cur_h = GetSystemMetrics(SM_CYSCREEN);
+    cur_bpp = get_desktop_bpp();
+    if (cur_w == (int)w && cur_h == (int)h && cur_bpp == bpp &&
+        refresh == 0u && dd->cds_changed == 0u) {
+        dd->cds_wanted = 0u;
+        return;
+    }
+
+    zero_bytes(&dm, (DWORD)sizeof(dm));
+    dm.dmSize = (WORD)sizeof(DEVMODEA);
+    dm.dmFields = (DWORD)(DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT);
+    dm.dmBitsPerPel = bpp;
+    dm.dmPelsWidth = w;
+    dm.dmPelsHeight = h;
+    if (refresh != 0u) {
+        dm.dmFields |= (DWORD)DM_DISPLAYFREQUENCY;
+        dm.dmDisplayFrequency = refresh;
+    }
+
+    dd->cds_wanted = 0u;
+    if (ChangeDisplaySettingsA(&dm, (DWORD)(CDS_TEST | CDS_FULLSCREEN)) == DISP_CHANGE_SUCCESSFUL) {
+        LONG res;
+        dd->in_cds = 1u;
+        res = ChangeDisplaySettingsA(&dm, (DWORD)CDS_FULLSCREEN);
+        dd->in_cds = 0u;
+        if (res == DISP_CHANGE_SUCCESSFUL) {
+            dd->cds_changed = 1u;
+        }
+    }
+}
+
+static void dd_restore_cds_mode(G9DirectDraw7 *dd) {
+    dd->cds_wanted = 0u;
+    if (dd->cds_changed != 0u) {
+        dd->in_cds = 1u;
+        (void)ChangeDisplaySettingsA(NULL, 0u);
+        dd->in_cds = 0u;
+        dd->cds_changed = 0u;
+    }
+}
+
+static void dd_save_window_state(G9DirectDraw7 *dd) {
+    if ((dd->coop_flags & DDSCL_NOWINDOWCHANGES) != 0u) {
+        return;
+    }
+    if (dd->hwnd == NULL || !IsWindow(dd->hwnd)) {
+        return;
+    }
+    if (dd->saved_wnd_valid != 0u && dd->saved_wnd_hwnd == dd->hwnd) {
+        return;
+    }
+    dd->saved_wnd_hwnd = dd->hwnd;
+    dd->saved_wnd_style = GetWindowLongA(dd->hwnd, GWL_STYLE);
+    dd->saved_wnd_exstyle = GetWindowLongA(dd->hwnd, GWL_EXSTYLE);
+    zero_bytes(&dd->saved_wnd_rect, (DWORD)sizeof(dd->saved_wnd_rect));
+    (void)GetWindowRect(dd->hwnd, &dd->saved_wnd_rect);
+    dd->saved_wnd_valid = 1u;
+}
+
+static void dd_apply_fullscreen_window(G9DirectDraw7 *dd) {
+    DWORD w, h;
+    LONG style, fs_style;
+
+    if ((dd->coop_flags & DDSCL_NOWINDOWCHANGES) != 0u) {
+        return;
+    }
+    if (dd->hwnd == NULL || !IsWindow(dd->hwnd)) {
+        return;
+    }
+    dd_save_window_state(dd);
+
+    if (dd->mode_set != 0u) {
+        w = dd->mode_w;
+        h = dd->mode_h;
+    } else {
+        int sx = GetSystemMetrics(SM_CXSCREEN);
+        int sy = GetSystemMetrics(SM_CYSCREEN);
+        w = (sx > 0) ? (DWORD)sx : 640u;
+        h = (sy > 0) ? (DWORD)sy : 480u;
+    }
+
+    dd->in_wnd_change = 1u;
+    style = GetWindowLongA(dd->hwnd, GWL_STYLE);
+    fs_style = (style & ~(LONG)(WS_CAPTION | WS_THICKFRAME | WS_BORDER |
+                                WS_DLGFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+                                WS_SYSMENU)) | (LONG)WS_POPUP;
+    if (fs_style != style) {
+        (void)SetWindowLongA(dd->hwnd, GWL_STYLE, fs_style);
+    }
+    if (IsWindowVisible(dd->hwnd)) {
+        (void)SetWindowPos(dd->hwnd, HWND_TOPMOST, 0, 0, (int)w, (int)h,
+                           (UINT)(SWP_FRAMECHANGED | SWP_SHOWWINDOW));
+        if (!IsIconic(dd->hwnd)) {
+            (void)SetForegroundWindow(dd->hwnd);
+        }
+        dd->focus_observed = 1u;
+    } else {
+        (void)SetWindowPos(dd->hwnd, NULL, 0, 0, (int)w, (int)h,
+                           (UINT)(SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED));
+    }
+    dd->in_wnd_change = 0u;
+}
+
+static void dd_restore_window_state(G9DirectDraw7 *dd) {
+    HWND hw;
+
+    if (dd->saved_wnd_valid == 0u) {
+        return;
+    }
+    hw = dd->saved_wnd_hwnd;
+    dd->saved_wnd_valid = 0u;
+    dd->saved_wnd_hwnd = NULL;
+    if (hw == NULL || !IsWindow(hw)) {
+        return;
+    }
+
+    dd->in_wnd_change = 1u;
+    (void)SetWindowLongA(hw, GWL_STYLE, dd->saved_wnd_style);
+    (void)SetWindowLongA(hw, GWL_EXSTYLE, dd->saved_wnd_exstyle);
+    (void)SetWindowPos(
+        hw, HWND_NOTOPMOST,
+        dd->saved_wnd_rect.left, dd->saved_wnd_rect.top,
+        dd->saved_wnd_rect.right - dd->saved_wnd_rect.left,
+        dd->saved_wnd_rect.bottom - dd->saved_wnd_rect.top,
+        (UINT)(SWP_FRAMECHANGED | SWP_NOACTIVATE));
+    (void)InvalidateRect(hw, NULL, TRUE);
+    dd->in_wnd_change = 0u;
+}
+
+static G9DDSubclass *find_subclass(HWND hwnd) {
+    G9DDSubclass *cur;
+    for (cur = g_subclasses; cur != NULL; cur = cur->next) {
+        if (cur->hwnd == hwnd) {
+            return cur;
+        }
+    }
+    return NULL;
+}
+
+static void unlink_subclass(G9DDSubclass *node) {
+    G9DDSubclass **pp = &g_subclasses;
+    while (*pp != NULL) {
+        if (*pp == node) {
+            *pp = node->next;
+            node->next = NULL;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static void dd_subclass_remove(G9DirectDraw7 *dd);
+
+static void dd_handle_focus_loss(G9DirectDraw7 *dd, int auto_minimize) {
+    if (!dd_is_exclusive(dd)) {
+        return;
+    }
+    dd->focus_lost = 1u;
+    dd->gdi_flipped = 0u;
+    dd_mark_vidmem_surfaces_lost(dd);
+    dd_suspend_gpu(dd);
+    if (dd->cds_changed != 0u) {
+        dd_restore_cds_mode(dd);
+        dd->cds_wanted = 1u;
+    }
+    if ((dd->coop_flags & DDSCL_NOWINDOWCHANGES) == 0u &&
+        dd->hwnd != NULL && IsWindow(dd->hwnd)) {
+        dd->in_wnd_change = 1u;
+        (void)SetWindowPos(dd->hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                           (UINT)(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
+        if (auto_minimize && !IsIconic(dd->hwnd) && IsWindowVisible(dd->hwnd)) {
+            (void)ShowWindow(dd->hwnd, SW_MINIMIZE);
+        }
+        dd->in_wnd_change = 0u;
+    }
+}
+
+static void dd_handle_focus_gain(G9DirectDraw7 *dd) {
+    if (!dd_is_exclusive(dd) || g_excl_dd != dd) {
+        return;
+    }
+    if (dd->focus_lost == 0u) {
+        return;
+    }
+    dd->focus_lost = 0u;
+    if (dd->mode_set != 0u) {
+        if (dd->cds_wanted != 0u) {
+            dd_try_cds_mode(dd, dd->mode_w, dd->mode_h, 32u, dd->mode_refresh);
+        }
+        dd_apply_fullscreen_window(dd);
+    }
+}
+
+static void dd_handle_window_destroy(G9DirectDraw7 *dd) {
+    dd_handle_focus_loss(dd, 0);
+    dd_restore_cds_mode(dd);
+    dd->saved_wnd_valid = 0u;
+    dd->saved_wnd_hwnd = NULL;
+    if (g_excl_dd == dd) {
+        g_excl_dd = NULL;
+    }
+    dd_subclass_remove(dd);
+}
+
+static int hwnd_belongs_to_dd(const G9DirectDraw7 *dd, HWND other) {
+    HWND fw;
+    if (other == NULL) {
+        return 0;
+    }
+    fw = dd_effective_focus_hwnd(dd);
+    if (other == fw || other == dd->hwnd) {
+        return 1;
+    }
+    if (fw != NULL && GetWindow(other, GW_OWNER) == fw) {
+        return 1;
+    }
+    if (dd->hwnd != NULL && GetWindow(other, GW_OWNER) == dd->hwnd) {
+        return 1;
+    }
+    return 0;
+}
+
+static void dd_notify_display_change(void) {
+    int sx = GetSystemMetrics(SM_CXSCREEN);
+    int sy = GetSystemMetrics(SM_CYSCREEN);
+    DWORD bpp = get_desktop_bpp();
+    G9DirectDraw7 *cur;
+
+    for (cur = g_live_dds; cur != NULL; cur = cur->next) {
+        if (!dd_is_exclusive(cur) && cur->primary != NULL && cur->desktop_w != 0u) {
+            if ((DWORD)sx != cur->desktop_w || (DWORD)sy != cur->desktop_h ||
+                bpp != cur->desktop_bpp) {
+                cur->wrong_mode = 1u;
+                cur->primary->lost = 1u;
+            }
+        }
+    }
+}
+
+static LRESULT CALLBACK dd_focus_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    G9DDSubclass *node = find_subclass(hwnd);
+    WNDPROC orig;
+    G9DirectDraw7 *dd;
+
+    if (node == NULL) {
+        return 0;
+    }
+    orig = node->orig_proc;
+    dd = node->dd;
+
+    if (dd != NULL && dd->magic == G9DD_MAGIC_DD && dd->refcount > 0 &&
+        dd->in_wnd_change == 0u) {
+        if (dd_is_exclusive(dd)) {
+            if (msg == WM_ACTIVATEAPP) {
+                if (wp == 0u) {
+                    dd_handle_focus_loss(dd, 1);
+                } else if (!IsIconic(hwnd)) {
+                    dd->focus_observed = 1u;
+                    dd_handle_focus_gain(dd);
+                }
+            } else if (msg == WM_ACTIVATE) {
+                WORD state = (WORD)(wp & 0xFFFFu);
+                if (state == WA_INACTIVE) {
+                    HWND other = (HWND)(UINT_PTR)lp;
+                    if (!hwnd_belongs_to_dd(dd, other)) {
+                        dd_handle_focus_loss(dd, 0);
+                    }
+                } else if (!IsIconic(hwnd)) {
+                    dd->focus_observed = 1u;
+                    dd_handle_focus_gain(dd);
+                }
+            } else if (msg == WM_SIZE) {
+                if (wp == SIZE_MINIMIZED) {
+                    dd_handle_focus_loss(dd, 0);
+                } else if ((wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED) &&
+                           dd->focus_lost != 0u) {
+                    HWND fg = GetForegroundWindow();
+                    if (hwnd_belongs_to_dd(dd, fg)) {
+                        dd->focus_observed = 1u;
+                        dd_handle_focus_gain(dd);
+                    }
+                }
+            } else if (msg == WM_SHOWWINDOW) {
+                if (wp != 0u && dd->mode_set != 0u && dd->focus_lost == 0u) {
+                    if (dd->cds_wanted != 0u) {
+                        dd_try_cds_mode(dd, dd->mode_w, dd->mode_h, 32u, dd->mode_refresh);
+                    }
+                    dd_apply_fullscreen_window(dd);
+                } else if (wp == 0u && dd->focus_observed != 0u) {
+                    dd_handle_focus_loss(dd, 0);
+                }
+            } else if (msg == WM_DISPLAYCHANGE) {
+                if (dd->in_cds == 0u) {
+                    dd_notify_display_change();
+                }
+            } else if (msg == WM_DESTROY) {
+                dd_handle_window_destroy(dd);
+            }
+        } else if (msg == WM_DISPLAYCHANGE) {
+            if (dd->in_cds == 0u) {
+                dd_notify_display_change();
+            }
+        } else if (msg == WM_DESTROY) {
+            dd_subclass_remove(dd);
+        }
+    }
+
+    if (msg == WM_NCDESTROY) {
+        G9DDSubclass *still = find_subclass(hwnd);
+        if (still != NULL) {
+            if (still->dd != NULL && still->dd->subclassed_hwnd == hwnd) {
+                still->dd->subclassed_hwnd = NULL;
+            }
+            unlink_subclass(still);
+            GlobalFree(still);
+        }
+    }
+
+    return (orig != NULL) ? CallWindowProcA(orig, hwnd, msg, wp, lp) : 0;
+}
+
+static void dd_subclass_install(G9DirectDraw7 *dd, HWND hwnd) {
+    G9DDSubclass *node;
+    WNDPROC prev;
+    DWORD pid = 0u;
+
+    if (dd->subclassed_hwnd == hwnd) {
+        return;
+    }
+    if (dd->subclassed_hwnd != NULL) {
+        dd_subclass_remove(dd);
+    }
+    if (hwnd == NULL || !IsWindow(hwnd)) {
+        return;
+    }
+    (void)GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) {
+        return;
+    }
+
+    node = find_subclass(hwnd);
+    if (node != NULL) {
+        node->dd = dd;
+        dd->subclassed_hwnd = hwnd;
+        return;
+    }
+
+    node = (G9DDSubclass *)GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT,
+                                       (DWORD)sizeof(G9DDSubclass));
+    if (node == NULL) {
+        return;
+    }
+    node->hwnd = hwnd;
+    node->dd = dd;
+    node->next = g_subclasses;
+    g_subclasses = node;
+
+    prev = dd_set_wndproc(hwnd, dd_focus_wndproc);
+    if (prev == NULL || prev == dd_focus_wndproc) {
+        unlink_subclass(node);
+        GlobalFree(node);
+        return;
+    }
+    node->orig_proc = prev;
+    dd->subclassed_hwnd = hwnd;
+}
+
+static void dd_subclass_remove(G9DirectDraw7 *dd) {
+    HWND hwnd = dd->subclassed_hwnd;
+    G9DDSubclass *node;
+
+    if (hwnd == NULL) {
+        return;
+    }
+    dd->subclassed_hwnd = NULL;
+    node = find_subclass(hwnd);
+    if (node == NULL) {
+        return;
+    }
+    if (node->dd == dd) {
+        node->dd = NULL;
+    }
+    if (!IsWindow(hwnd)) {
+        unlink_subclass(node);
+        GlobalFree(node);
+    } else if (dd_get_wndproc(hwnd) == dd_focus_wndproc) {
+        (void)dd_set_wndproc(hwnd, node->orig_proc);
+        unlink_subclass(node);
+        GlobalFree(node);
+    }
+}
+
+static void dd_refresh_focus_state(G9DirectDraw7 *dd) {
+    if (dd == NULL) {
+        return;
+    }
+    if (dd->gpu_release_pending != 0u &&
+        (dd->gpu_thread == 0u || GetCurrentThreadId() == dd->gpu_thread)) {
+        dd_suspend_gpu(dd);
+    }
+    if (dd_is_exclusive(dd)) {
+        HWND fw = dd_effective_focus_hwnd(dd);
+        HWND fg;
+
+        if (fw == NULL || !IsWindow(fw)) {
+            if (dd->focus_lost == 0u) {
+                dd_handle_focus_loss(dd, 0);
+            }
+            return;
+        }
+        if (IsIconic(fw)) {
+            if (dd->focus_lost == 0u) {
+                dd_handle_focus_loss(dd, 0);
+            }
+            return;
+        }
+        fg = GetForegroundWindow();
+        if (hwnd_belongs_to_dd(dd, fg) && IsWindowVisible(fw)) {
+            dd->focus_observed = 1u;
+            if (dd->focus_lost != 0u && g_excl_dd == dd) {
+                dd_handle_focus_gain(dd);
+            }
+        } else if (dd->focus_observed != 0u && fg != NULL && !hwnd_belongs_to_dd(dd, fg)) {
+            if (dd->focus_lost == 0u) {
+                dd_handle_focus_loss(dd, 0);
+            }
+        }
+    } else if (dd->primary != NULL && dd->desktop_w != 0u && dd->in_cds == 0u &&
+               (g_excl_dd == NULL || g_excl_dd->cds_changed == 0u)) {
+        int sx = GetSystemMetrics(SM_CXSCREEN);
+        int sy = GetSystemMetrics(SM_CYSCREEN);
+        DWORD bpp = get_desktop_bpp();
+        if (sx > 0 && sy > 0 &&
+            ((DWORD)sx != dd->desktop_w || (DWORD)sy != dd->desktop_h ||
+             bpp != dd->desktop_bpp)) {
+            dd->wrong_mode = 1u;
+            dd->primary->lost = 1u;
+        }
+    }
+}
+
+static HRESULT dd_resume_from_gdi(G9DirectDraw7 *dd) {
+    if (dd->gdi_flipped == 0u) {
+        return DD_OK;
+    }
+    if (dd->active_d3d != NULL && dd->d3d_gpu_suspended != 0u) {
+        HRESULT hr = dd_resume_d3d_gpu(dd);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    } else if (dd->active_d3d == NULL && dd->primary != NULL &&
+               dd->gpu_owner == G9DD_GPU_NONE) {
+        if (g_gpu_dd != NULL && g_gpu_dd != dd) {
+            HRESULT hr = yield_windowed_primary(g_gpu_dd);
+            if (FAILED(hr)) {
+                return hr;
+            }
+        }
+        if (!g9_begin((unsigned)dd->primary->w, (unsigned)dd->primary->h)) {
+            return DDERR_NODIRECTDRAWHW;
+        }
+        dd->gpu_owner = G9DD_GPU_PRIMARY;
+        dd->gpu_thread = GetCurrentThreadId();
+        dd->gpu_release_pending = 0u;
+        dd->primary->staging_valid = 0u;
+        g_gpu_dd = dd;
+    }
+    dd->gdi_flipped = 0u;
+    if (dd_is_exclusive(dd) && dd->focus_lost == 0u &&
+        (dd->coop_flags & DDSCL_NOWINDOWCHANGES) == 0u &&
+        dd->hwnd != NULL && IsWindow(dd->hwnd) && IsWindowVisible(dd->hwnd)) {
+        dd->in_wnd_change = 1u;
+        (void)SetWindowPos(dd->hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                           (UINT)(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
+        dd->in_wnd_change = 0u;
+    }
+    return DD_OK;
+}
+
+static void dd_restore_mode_internal(G9DirectDraw7 *dd, int mark_lost) {
+    int had_mode = (dd->mode_set != 0u || dd->cds_changed != 0u ||
+                    dd->saved_wnd_valid != 0u) ? 1 : 0;
+
+    dd->mode_set = 0u;
+    dd->mode_w = 0u;
+    dd->mode_h = 0u;
+    dd->mode_refresh = 0u;
+    dd->gdi_flipped = 0u;
+
+    if (had_mode || (mark_lost && dd_is_exclusive(dd))) {
+        dd_suspend_gpu(dd);
+        if (mark_lost && dd->primary != NULL) {
+            dd_mark_vidmem_surfaces_lost(dd);
+        }
+    }
+    dd_restore_cds_mode(dd);
+    dd_restore_window_state(dd);
 }
 
 static HWND primary_target_hwnd(const G9DDSurface7 *surf) {
@@ -770,7 +1459,8 @@ static int present_primary(G9DDSurface7 *surf) {
         return present_primary_staging(surf);
     }
     if ((dd->coop_flags & DDSCL_FULLSCREEN) != 0u &&
-        (dd->coop_flags & DDSCL_EXCLUSIVE) != 0u) {
+        (dd->coop_flags & DDSCL_EXCLUSIVE) != 0u &&
+        dd->gdi_flipped == 0u && dd->focus_lost == 0u) {
         /* Exclusive fullscreen presents directly to native G9R1 overlay if available,
          * falling back to the window HDC if G9_SHOW is not wired. */
         if (g9_present(NULL, 0, 0)) {
@@ -951,6 +1641,7 @@ static HRESULT execute_rect_copy(
                 }
             }
             dst_surf->has_gpu_content = 1u;
+            dst_surf->staging_dirty = 1u;
             if (!present_primary(dst_surf)) {
                 return DDERR_GENERIC;
             }
@@ -973,6 +1664,8 @@ static HRESULT execute_rect_copy(
              * via native G9R1 overlay without copying back through GDI. */
             if ((dd->coop_flags & (DDSCL_FULLSCREEN | DDSCL_EXCLUSIVE)) ==
                 (DDSCL_FULLSCREEN | DDSCL_EXCLUSIVE) &&
+                dd->gdi_flipped == 0u && dd->focus_lost == 0u &&
+                dd->d3d_gpu_suspended == 0u &&
                 dd->active_d3d != NULL && dd->active_d3d->target == src_surf &&
                 dd->active_d3d->in_scene == 0u &&
                 dx == 0u && dy == 0u && sx == 0u && sy == 0u &&
@@ -1298,9 +1991,13 @@ static ULONG STDMETHODCALLTYPE surf_Release(IDirectDrawSurface7 *This) {
     if (remaining == 0u) {
         G9DirectDraw7 *dd = surf->dd;
         G9DDClipper *clip = surf->clipper;
-        G9DDSurface7 *bb = surf->backbuffer;
+        G9DDSurface7 *chain_bbs[G9DD_MAX_BACKBUFFERS];
+        DWORD bb_count = 0u;
+        DWORD i;
 
         list_remove_surface(surf);
+        if (surf->mip_next)
+            IDirectDrawSurface7_Release(&surf->mip_next->iface);
         close_texture_dc(surf);
         if (surf->packed) GlobalFree(surf->packed);
         if (surf->depth) {
@@ -1310,13 +2007,32 @@ static ULONG STDMETHODCALLTYPE surf_Release(IDirectDrawSurface7 *This) {
         }
         surf->locked = 0u;
         surf->clipper = NULL;
-        surf->backbuffer = NULL;
+
+        if (surf->is_primary && surf->backbuffer_count > 0u) {
+            bb_count = surf->backbuffer_count;
+            if (bb_count > G9DD_MAX_BACKBUFFERS) {
+                bb_count = G9DD_MAX_BACKBUFFERS;
+            }
+            for (i = 0u; i < bb_count; ++i) {
+                chain_bbs[i] = surf->flip_chain[1u + i];
+                surf->flip_chain[1u + i] = NULL;
+                if (chain_bbs[i] != NULL) {
+                    chain_bbs[i]->flip_primary = NULL;
+                    chain_bbs[i]->flip_index = 0u;
+                }
+            }
+            surf->backbuffer_count = 0u;
+            surf->flip_chain[0] = NULL;
+        }
+        surf->flip_primary = NULL;
 
         if (clip != NULL) {
             IDirectDrawClipper_Release(&clip->iface);
         }
-        if (bb != NULL) {
-            IDirectDrawSurface7_Release(&bb->iface);
+        for (i = 0u; i < bb_count; ++i) {
+            if (chain_bbs[i] != NULL) {
+                IDirectDrawSurface7_Release(&chain_bbs[i]->iface);
+            }
         }
         if (surf->is_primary) {
             if (dd->primary == surf) {
@@ -1325,6 +2041,8 @@ static ULONG STDMETHODCALLTYPE surf_Release(IDirectDrawSurface7 *This) {
             if (dd->gpu_owner == G9DD_GPU_PRIMARY) {
                 g9_end();
                 dd->gpu_owner = G9DD_GPU_NONE;
+                dd->gpu_thread = 0u;
+                dd->gpu_release_pending = 0u;
                 if (g_gpu_dd == dd) {
                     g_gpu_dd = NULL;
                 }
@@ -1405,6 +2123,10 @@ static HRESULT STDMETHODCALLTYPE surf_Blt(
 
     if (dst_surf == NULL) {
         return DDERR_INVALIDOBJECT;
+    }
+    dd_refresh_focus_state(dst_surf->dd);
+    if (dst_surf->lost != 0u) {
+        return DDERR_SURFACELOST;
     }
     if (dst_surf->locked != 0u) {
         return DDERR_SURFACEBUSY;
@@ -1498,6 +2220,7 @@ static HRESULT STDMETHODCALLTYPE surf_Blt(
                     return DDERR_GENERIC;
                 }
                 dst_surf->has_gpu_content = 1u;
+                dst_surf->staging_dirty = 1u;
                 if (!present_primary(dst_surf)) {
                     return DDERR_GENERIC;
                 }
@@ -1559,6 +2282,12 @@ static HRESULT STDMETHODCALLTYPE surf_Blt(
         src_surf = surface_from_iface(lpDDSrcSurface);
         if (src_surf == NULL) {
             return DDERR_INVALIDPARAMS;
+        }
+        if (src_surf->dd != dst_surf->dd) {
+            dd_refresh_focus_state(src_surf->dd);
+        }
+        if (src_surf->lost != 0u) {
+            return DDERR_SURFACELOST;
         }
         if (src_surf->locked != 0u) {
             return DDERR_SURFACEBUSY;
@@ -1678,6 +2407,10 @@ static HRESULT STDMETHODCALLTYPE surf_BltFast(
     if (dst_surf == NULL) {
         return DDERR_INVALIDOBJECT;
     }
+    dd_refresh_focus_state(dst_surf->dd);
+    if (dst_surf->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
     if (dst_surf->locked != 0u) {
         return DDERR_SURFACEBUSY;
     }
@@ -1696,6 +2429,12 @@ static HRESULT STDMETHODCALLTYPE surf_BltFast(
     src_surf = surface_from_iface(lpDDSrcSurface);
     if (src_surf == NULL) {
         return DDERR_INVALIDPARAMS;
+    }
+    if (src_surf->dd != dst_surf->dd) {
+        dd_refresh_focus_state(src_surf->dd);
+    }
+    if (src_surf->lost != 0u) {
+        return DDERR_SURFACELOST;
     }
     if (src_surf->locked != 0u) {
         return DDERR_SURFACEBUSY;
@@ -1728,6 +2467,83 @@ static HRESULT STDMETHODCALLTYPE surf_BltFast(
                              bw, bh);
 }
 
+static G9DDSurface7 *flip_chain_next(const G9DDSurface7 *surf) {
+    if (surf->is_primary && surf->backbuffer_count > 0u) {
+        return surf->flip_chain[1];
+    }
+    if (surf->is_backbuffer && surf->flip_primary != NULL) {
+        G9DDSurface7 *prim = surf->flip_primary;
+        DWORD n = prim->backbuffer_count + 1u;
+        if (n > 1u && surf->flip_index < n) {
+            return prim->flip_chain[(surf->flip_index + 1u) % n];
+        }
+    }
+    return NULL;
+}
+
+static DWORD collect_attached_surfaces(G9DDSurface7 *surf, G9DDSurface7 **out_list, DWORD cap) {
+    DWORD count = 0u;
+    G9DDSurface7 *next_flip = flip_chain_next(surf);
+
+    if (surf->mip_next && count < cap) {
+        IDirectDrawSurface7_AddRef(&surf->mip_next->iface);
+        out_list[count++] = surf->mip_next;
+    }
+    if (next_flip != NULL && count < cap) {
+        IDirectDrawSurface7_AddRef(&next_flip->iface);
+        out_list[count++] = next_flip;
+    }
+    if (surf->depth != NULL && count < cap) {
+        IDirectDrawSurface7_AddRef(&surf->depth->iface);
+        out_list[count++] = surf->depth;
+    }
+    return count;
+}
+
+static void flip_chain_rotate_left(G9DDSurface7 *prim, DWORD steps) {
+    DWORD n = prim->backbuffer_count + 1u;
+    DWORD s, i;
+
+    if (n <= 1u) {
+        return;
+    }
+    steps %= n;
+    for (s = 0u; s < steps; ++s) {
+        DWORD *old_front = prim->staging;
+        prim->staging = prim->flip_chain[1]->pixels;
+        for (i = 1u; i + 1u < n; ++i) {
+            prim->flip_chain[i]->pixels = prim->flip_chain[i + 1u]->pixels;
+        }
+        prim->flip_chain[n - 1u]->pixels = old_front;
+        prim->gdi_surface_idx = (prim->gdi_surface_idx + n - 1u) % n;
+    }
+}
+
+static void wait_vblank_edges(DWORD intervals) {
+    DWORD e;
+    if (intervals == 0u || g9_timing() == 0u) {
+        return;
+    }
+    for (e = 0u; e < intervals; ++e) {
+        DWORD start = GetTickCount();
+        unsigned prev = g9_timing();
+        unsigned i;
+        if (prev == 0u) {
+            return;
+        }
+        for (i = 0u; i < 1000000u && GetTickCount() - start < 50u; ++i) {
+            unsigned t = g9_timing();
+            if (t == 0u) {
+                return;
+            }
+            if (((t ^ prev) & 65536u) != 0u && (t & 65536u) != 0u) {
+                break;
+            }
+            prev = t;
+        }
+    }
+}
+
 static HRESULT STDMETHODCALLTYPE surf_DeleteAttachedSurface(
     IDirectDrawSurface7 *This,
     DWORD dwFlags,
@@ -1737,6 +2553,9 @@ static HRESULT STDMETHODCALLTYPE surf_DeleteAttachedSurface(
     G9DDSurface7 *z = surface_from_iface(lpDDSAttachedSurface);
     if (!rt) return DDERR_INVALIDOBJECT;
     if (!z || dwFlags) return DDERR_INVALIDPARAMS;
+    if (z->is_backbuffer && (z->flip_primary == rt ||
+        (rt->is_backbuffer && rt->flip_primary != NULL && rt->flip_primary == z->flip_primary)))
+        return DDERR_CANNOTDETACHSURFACE;
     if (rt->depth != z) return DDERR_SURFACENOTATTACHED;
     if (rt->locked || (rt->dd->active_d3d && rt->dd->active_d3d->target == rt))
         return DDERR_SURFACEBUSY;
@@ -1751,8 +2570,29 @@ static HRESULT STDMETHODCALLTYPE surf_EnumAttachedSurfaces(
     LPVOID lpContext,
     LPDDENUMSURFACESCALLBACK7 lpEnumSurfacesCallback)
 {
-    (void)This; (void)lpContext; (void)lpEnumSurfacesCallback;
-    return DDERR_UNSUPPORTED;
+    G9DDSurface7 *surf = surface_from_iface(This);
+    G9DDSurface7 *attached[2];
+    DWORD count, i;
+
+    if (surf == NULL) {
+        return DDERR_INVALIDOBJECT;
+    }
+    if (lpEnumSurfacesCallback == NULL) {
+        return DDERR_INVALIDPARAMS;
+    }
+    count = collect_attached_surfaces(surf, attached, 2u);
+    for (i = 0u; i < count; ++i) {
+        DDSURFACEDESC2 desc;
+        fill_surface_desc(attached[i], &desc);
+        if (lpEnumSurfacesCallback(&attached[i]->iface, &desc, lpContext) == DDENUMRET_CANCEL) {
+            DWORD j;
+            for (j = i + 1u; j < count; ++j) {
+                IDirectDrawSurface7_Release(&attached[j]->iface);
+            }
+            break;
+        }
+    }
+    return DD_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE surf_EnumOverlayZOrders(
@@ -1770,14 +2610,23 @@ static HRESULT STDMETHODCALLTYPE surf_Flip(
     LPDIRECTDRAWSURFACE7 lpDDSurfaceTargetOverride,
     DWORD dwFlags)
 {
+    const DWORD interval_mask = (DWORD)(DDFLIP_INTERVAL2 | DDFLIP_INTERVAL3 | DDFLIP_INTERVAL4);
     const DWORD allowed = (DWORD)(DDFLIP_WAIT | DDFLIP_NOVSYNC | DDFLIP_DONOTWAIT |
-                                  DDFLIP_INTERVAL2 | DDFLIP_INTERVAL3 | DDFLIP_INTERVAL4);
+                                  interval_mask);
     G9DDSurface7 *surf = surface_from_iface(This);
+    G9DirectDraw7 *dd;
+    G9DDSurface7 *src_bb;
+    DWORD target_idx = 1u;
+    DWORD i, iv_flags;
+    HRESULT hr;
 
     if (surf == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    if (!surf->is_primary || surf->backbuffer == NULL) {
+    dd = surf->dd;
+    dd_refresh_focus_state(dd);
+
+    if (!surf->is_primary || surf->backbuffer_count == 0u) {
         return DDERR_NOTFLIPPABLE;
     }
     if ((dwFlags & (DDFLIP_EVEN | DDFLIP_ODD | DDFLIP_STEREO)) != 0u) {
@@ -1786,14 +2635,120 @@ static HRESULT STDMETHODCALLTYPE surf_Flip(
     if ((dwFlags & ~allowed) != 0u) {
         return DDERR_INVALIDPARAMS;
     }
-    if (lpDDSurfaceTargetOverride != NULL &&
-        lpDDSurfaceTargetOverride != &surf->backbuffer->iface) {
+    if ((dwFlags & DDFLIP_WAIT) != 0u && (dwFlags & DDFLIP_DONOTWAIT) != 0u) {
         return DDERR_INVALIDPARAMS;
     }
-    if (surf->locked != 0u || surf->backbuffer->locked != 0u) {
+    iv_flags = dwFlags & interval_mask;
+    if (iv_flags != 0u &&
+        iv_flags != DDFLIP_INTERVAL2 &&
+        iv_flags != DDFLIP_INTERVAL3 &&
+        iv_flags != DDFLIP_INTERVAL4) {
+        return DDERR_INVALIDPARAMS;
+    }
+
+    if (lpDDSurfaceTargetOverride != NULL) {
+        G9DDSurface7 *ov = surface_from_iface(lpDDSurfaceTargetOverride);
+        DWORD found = 0u;
+        if (ov == NULL || ov == surf) {
+            return DDERR_INVALIDPARAMS;
+        }
+        for (i = 1u; i <= surf->backbuffer_count; ++i) {
+            if (surf->flip_chain[i] == ov) {
+                target_idx = i;
+                found = 1u;
+                break;
+            }
+        }
+        if (found == 0u) {
+            return DDERR_INVALIDPARAMS;
+        }
+    }
+
+    if (!dd_is_exclusive(dd) || g_excl_dd != dd) {
+        return DDERR_NOEXCLUSIVEMODE;
+    }
+    if (dd->focus_lost != 0u) {
+        dd_mark_vidmem_surfaces_lost(dd);
+        return DDERR_SURFACELOST;
+    }
+    for (i = 0u; i <= surf->backbuffer_count; ++i) {
+        if (surf->flip_chain[i] == NULL || surf->flip_chain[i]->lost != 0u) {
+            return DDERR_SURFACELOST;
+        }
+    }
+    for (i = 0u; i <= surf->backbuffer_count; ++i) {
+        if (surf->flip_chain[i]->locked != 0u) {
+            return DDERR_SURFACEBUSY;
+        }
+    }
+    if (dd->active_d3d != NULL && dd->active_d3d->in_scene != 0u) {
         return DDERR_SURFACEBUSY;
     }
-    return execute_rect_copy(surf, 0u, 0u, surf->backbuffer, 0u, 0u, surf->w, surf->h);
+
+    if (dd->gdi_flipped != 0u) {
+        hr = dd_resume_from_gdi(dd);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    if (dd->cds_wanted != 0u && dd->mode_set != 0u &&
+        dd->hwnd != NULL && IsWindowVisible(dd->hwnd)) {
+        dd_try_cds_mode(dd, dd->mode_w, dd->mode_h, 32u, dd->mode_refresh);
+    }
+
+    src_bb = surf->flip_chain[target_idx];
+    if (surf_is_active_offscreen_d3d(src_bb)) {
+        if (!sync_offscreen_d3d_readback(src_bb)) {
+            return DDERR_GENERIC;
+        }
+    }
+    if (dd->gpu_owner == G9DD_GPU_PRIMARY && surf->staging_dirty != 0u) {
+        if (!gpu_read_rect(surf, 0u, 0u, surf->w, surf->h,
+                           surf->staging, surf->w, 0u, 0u)) {
+            return DDERR_GENERIC;
+        }
+        surf->staging_dirty = 0u;
+    }
+
+    if ((dwFlags & (DDFLIP_NOVSYNC | DDFLIP_DONOTWAIT)) == 0u) {
+        DWORD intervals = 1u;
+        if (iv_flags == DDFLIP_INTERVAL2) intervals = 2u;
+        else if (iv_flags == DDFLIP_INTERVAL3) intervals = 3u;
+        else if (iv_flags == DDFLIP_INTERVAL4) intervals = 4u;
+        wait_vblank_edges(intervals);
+    }
+
+    flip_chain_rotate_left(surf, target_idx);
+    surf->staging_valid = (dd->gpu_owner == G9DD_GPU_PRIMARY) ? 0u : 1u;
+    surf->staging_dirty = 0u;
+
+    if (dd->active_d3d != NULL && dd->d3d_gpu_suspended == 0u &&
+        dd->active_d3d->target == src_bb) {
+        /* G9R1 s->pixels already holds the rendered frame from src_bb. */
+        if (g9_present(NULL, 0, 0)) {
+            return DD_OK;
+        }
+        return present_primary_staging(surf) ? DD_OK : DDERR_GENERIC;
+    }
+    if (dd->gpu_owner == G9DD_GPU_PRIMARY) {
+        if (!gpu_blit_tiled(0u, 0u, surf->w, surf->h, surf->staging, surf->w)) {
+            return DDERR_GENERIC;
+        }
+        surf->has_gpu_content = 1u;
+        return present_primary(surf) ? DD_OK : DDERR_GENERIC;
+    }
+    if (dd->active_d3d != NULL && dd->d3d_gpu_suspended == 0u &&
+        dd->active_d3d->target != NULL &&
+        dd->active_d3d->target->w == surf->w && dd->active_d3d->target->h == surf->h) {
+        if (!gpu_blit_tiled(0u, 0u, surf->w, surf->h, surf->staging, surf->w)) {
+            return DDERR_GENERIC;
+        }
+        if (g9_present(NULL, 0, 0)) {
+            return DD_OK;
+        }
+        return present_primary_staging(surf) ? DD_OK : DDERR_GENERIC;
+    }
+    return present_primary_staging(surf) ? DD_OK : DDERR_GENERIC;
 }
 
 static HRESULT STDMETHODCALLTYPE surf_GetAttachedSurface(
@@ -1802,6 +2757,8 @@ static HRESULT STDMETHODCALLTYPE surf_GetAttachedSurface(
     LPDIRECTDRAWSURFACE7 *lplpDDAttachedSurface)
 {
     G9DDSurface7 *surf = surface_from_iface(This);
+    G9DDSurface7 *candidates[2];
+    DWORD i;
 
     if (lplpDDAttachedSurface != NULL) {
         *lplpDDAttachedSurface = NULL;
@@ -1812,14 +2769,28 @@ static HRESULT STDMETHODCALLTYPE surf_GetAttachedSurface(
     if (lpDDSCaps == NULL || lplpDDAttachedSurface == NULL) {
         return DDERR_INVALIDPARAMS;
     }
-    G9DDSurface7 *attached = (lpDDSCaps->dwCaps & DDSCAPS_ZBUFFER)
-                                ? surf->depth : surf->backbuffer;
-    if (attached && lpDDSCaps->dwCaps != 0u &&
-        !lpDDSCaps->dwCaps2 && !lpDDSCaps->dwCaps3 && !lpDDSCaps->dwCaps4 &&
-        (attached->caps.dwCaps & lpDDSCaps->dwCaps) == lpDDSCaps->dwCaps) {
-        IDirectDrawSurface7_AddRef(&attached->iface);
-        *lplpDDAttachedSurface = &attached->iface;
+    if (surf->mip_next && lpDDSCaps->dwCaps && !lpDDSCaps->dwCaps3 && !lpDDSCaps->dwCaps4 &&
+        (surf->mip_next->caps.dwCaps & lpDDSCaps->dwCaps) == lpDDSCaps->dwCaps &&
+        (surf->mip_next->caps.dwCaps2 & lpDDSCaps->dwCaps2) == lpDDSCaps->dwCaps2) {
+        IDirectDrawSurface7_AddRef(&surf->mip_next->iface);
+        *lplpDDAttachedSurface = &surf->mip_next->iface;
         return DD_OK;
+    }
+    if (lpDDSCaps->dwCaps == 0u ||
+        lpDDSCaps->dwCaps2 != 0u || lpDDSCaps->dwCaps3 != 0u || lpDDSCaps->dwCaps4 != 0u) {
+        return DDERR_NOTFOUND;
+    }
+
+    candidates[0] = (lpDDSCaps->dwCaps & DDSCAPS_ZBUFFER) ? surf->depth : flip_chain_next(surf);
+    candidates[1] = (lpDDSCaps->dwCaps & DDSCAPS_ZBUFFER) ? flip_chain_next(surf) : surf->depth;
+    for (i = 0u; i < 2u; ++i) {
+        G9DDSurface7 *attached = candidates[i];
+        if (attached != NULL &&
+            (attached->caps.dwCaps & lpDDSCaps->dwCaps) == lpDDSCaps->dwCaps) {
+            IDirectDrawSurface7_AddRef(&attached->iface);
+            *lplpDDAttachedSurface = &attached->iface;
+            return DD_OK;
+        }
     }
     return DDERR_NOTFOUND;
 }
@@ -1834,6 +2805,10 @@ static HRESULT STDMETHODCALLTYPE surf_GetBltStatus(
     }
     if (dwFlags != DDGBS_CANBLT && dwFlags != DDGBS_ISBLTDONE) {
         return DDERR_INVALIDPARAMS;
+    }
+    dd_refresh_focus_state(surf->dd);
+    if (surf->lost != 0u) {
+        return DDERR_SURFACELOST;
     }
     return DD_OK;
 }
@@ -1887,31 +2862,60 @@ static HRESULT STDMETHODCALLTYPE surf_GetColorKey(
 static HRESULT STDMETHODCALLTYPE surf_GetDC(IDirectDrawSurface7 *This, HDC *lphDC) {
     G9DDSurface7 *surf = surface_from_iface(This);
     BITMAPINFO bi;
+    DWORD *src_base;
+
     if (!surf) return DDERR_INVALIDOBJECT;
     if (!lphDC) return DDERR_INVALIDPARAMS;
     *lphDC = NULL;
-    if (surf->locked) return DDERR_SURFACEBUSY;
-    if (!(surf->caps.dwCaps & DDSCAPS_TEXTURE) || !surf->pixels ||
-        (!g9_is565(&surf->pf) && surf->pf.dwRBitMask != 0xff0000u))
+    dd_refresh_focus_state(surf->dd);
+    if (surf->lost != 0u) return DDERR_SURFACELOST;
+    if (surf->texture_dc != NULL) return DDERR_DCALREADYCREATED;
+    if (surf->locked != 0u) return DDERR_SURFACEBUSY;
+    if ((surf->caps.dwCaps & DDSCAPS_ZBUFFER) != 0u) return DDERR_UNSUPPORTED;
+    if (!g9_is565(&surf->pf) && surf->pf.dwRBitMask != 0xff0000u)
         return DDERR_UNSUPPORTED;
-    zero_bytes(&bi, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+
+    if (surf->is_primary) {
+        if (primary_blocked_by_scene(surf)) return DDERR_SURFACEBUSY;
+        if (surf->staging == NULL) return DDERR_CANTCREATEDC;
+        if (primary_owns_direct_gpu(surf)) {
+            if (surf->has_gpu_content != 0u &&
+                !gpu_read_rect(surf, 0u, 0u, surf->w, surf->h,
+                               surf->staging, surf->w, 0u, 0u)) {
+                return DDERR_GENERIC;
+            }
+            surf->staging_dirty = 0u;
+        } else if (!primary_uses_staging(surf)) {
+            return DDERR_SURFACEBUSY;
+        }
+        src_base = surf->staging;
+    } else {
+        if (surf->pixels == NULL) return DDERR_UNSUPPORTED;
+        if (surf_is_active_offscreen_d3d(surf)) {
+            if (surf->dd->active_d3d->in_scene != 0u) return DDERR_SURFACEBUSY;
+            if (!sync_offscreen_d3d_readback(surf)) return DDERR_GENERIC;
+        }
+        src_base = surf->pixels;
+    }
+
+    zero_bytes(&bi, (DWORD)sizeof(bi));
+    bi.bmiHeader.biSize = (DWORD)sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = (LONG)surf->w;
     bi.bmiHeader.biHeight = -(LONG)surf->h;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     surf->texture_dc = CreateCompatibleDC(NULL);
     if (surf->texture_dc)
-        surf->bitmap = CreateDIBSection(surf->texture_dc,&bi,DIB_RGB_COLORS,
-                                        (void **)&surf->dib,NULL,0);
+        surf->bitmap = CreateDIBSection(surf->texture_dc, &bi, DIB_RGB_COLORS,
+                                        (void **)&surf->dib, NULL, 0u);
     if (surf->bitmap && surf->dib)
-        surf->old_bitmap = SelectObject(surf->texture_dc,surf->bitmap);
+        surf->old_bitmap = SelectObject(surf->texture_dc, surf->bitmap);
     if (!surf->old_bitmap || surf->old_bitmap == HGDI_ERROR) {
         surf->old_bitmap = NULL;
         close_texture_dc(surf);
         return DDERR_CANTCREATEDC;
     }
-    copy_bytes(surf->dib, surf->pixels, surf->w*surf->h*4u);
+    copy_bytes(surf->dib, src_base, surf->w * surf->h * 4u);
     surf->locked = 1u;
     *lphDC = surf->texture_dc;
     return DD_OK;
@@ -1927,6 +2931,13 @@ static HRESULT STDMETHODCALLTYPE surf_GetFlipStatus(
     }
     if (dwFlags != DDGFS_CANFLIP && dwFlags != DDGFS_ISFLIPDONE) {
         return DDERR_INVALIDPARAMS;
+    }
+    dd_refresh_focus_state(surf->dd);
+    if (surf->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
+    if ((surf->caps.dwCaps & DDSCAPS_FLIP) == 0u) {
+        return DDERR_NOTFLIPPABLE;
     }
     return DD_OK;
 }
@@ -1995,6 +3006,10 @@ static HRESULT STDMETHODCALLTYPE surf_IsLost(IDirectDrawSurface7 *This) {
     if (surf == NULL) {
         return DDERR_INVALIDOBJECT;
     }
+    dd_refresh_focus_state(surf->dd);
+    if (surf->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
     return DD_OK;
 }
 
@@ -2015,6 +3030,10 @@ static HRESULT STDMETHODCALLTYPE surf_Lock(
 
     if (surf == NULL) {
         return DDERR_INVALIDOBJECT;
+    }
+    dd_refresh_focus_state(surf->dd);
+    if (surf->lost != 0u) {
+        return DDERR_SURFACELOST;
     }
     if (lpDDSurfaceDesc == NULL || lpDDSurfaceDesc->dwSize != (DWORD)sizeof(DDSURFACEDESC2)) {
         return DDERR_INVALIDPARAMS;
@@ -2128,21 +3147,232 @@ static HRESULT STDMETHODCALLTYPE surf_Lock(
 
 static HRESULT STDMETHODCALLTYPE surf_ReleaseDC(IDirectDrawSurface7 *This, HDC hDC) {
     G9DDSurface7 *surf = surface_from_iface(This);
+    DWORD *dst_base;
+    DWORD i;
+
     if (!surf) return DDERR_INVALIDOBJECT;
     if (!hDC || hDC != surf->texture_dc) return DDERR_NODC;
     GdiFlush();
-    for (DWORD i=0; i<surf->w*surf->h; ++i)
-        surf->pixels[i] = (surf->dib[i]&0xffffffu) |
-            (surf_has_alpha(surf) ? (surf->pixels[i]&0xff000000u) : 0xff000000u);
+    dst_base = surf->is_primary ? surf->staging : surf->pixels;
+    if (surf->lost != 0u) {
+        close_texture_dc(surf);
+        surf->locked = 0u;
+        return DDERR_SURFACELOST;
+    }
+    if (dst_base != NULL && surf->dib != NULL) {
+        for (i = 0u; i < surf->w * surf->h; ++i) {
+            dst_base[i] = (surf->dib[i] & 0xffffffu) |
+                (surf_has_alpha(surf) ? (dst_base[i] & 0xff000000u) : 0xff000000u);
+        }
+    }
     close_texture_dc(surf);
     surf->locked = 0u;
+
+    if (surf->is_primary) {
+        if (primary_blocked_by_scene(surf)) {
+            return DDERR_SURFACEBUSY;
+        }
+        if (primary_owns_direct_gpu(surf)) {
+            if (!gpu_blit_tiled(0u, 0u, surf->w, surf->h, surf->staging, surf->w)) {
+                return DDERR_GENERIC;
+            }
+            surf->has_gpu_content = 1u;
+            surf->staging_dirty = 0u;
+            if (!present_primary(surf)) {
+                return DDERR_GENERIC;
+            }
+        } else if (primary_uses_staging(surf)) {
+            surf->staging_valid = 1u;
+            if (!present_primary_staging(surf)) {
+                return DDERR_GENERIC;
+            }
+        } else {
+            return DDERR_SURFACEBUSY;
+        }
+    } else if (surf_is_active_offscreen_d3d(surf)) {
+        if (surf->dd->active_d3d->in_scene != 0u) {
+            return DDERR_SURFACEBUSY;
+        }
+        if (!gpu_blit_tiled(0u, 0u, surf->w, surf->h, surf->pixels, surf->w)) {
+            return DDERR_GENERIC;
+        }
+    }
+    return DD_OK;
+}
+
+static HRESULT check_coop_for_restore(G9DirectDraw7 *dd) {
+    dd_refresh_focus_state(dd);
+    if (dd_is_exclusive(dd)) {
+        if (g_excl_dd != dd || dd->focus_lost != 0u) {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+        if (dd->wrong_mode != 0u) {
+            return DDERR_WRONGMODE;
+        }
+        return DD_OK;
+    }
+    if (g_excl_dd != NULL && g_excl_dd != dd && g_excl_dd->focus_lost == 0u) {
+        return DDERR_EXCLUSIVEMODEALREADYSET;
+    }
+    if (dd->wrong_mode != 0u) {
+        return DDERR_WRONGMODE;
+    }
     return DD_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE surf_Restore(IDirectDrawSurface7 *This) {
     G9DDSurface7 *surf = surface_from_iface(This);
+    G9DirectDraw7 *dd;
+    HRESULT hr;
+
     if (surf == NULL) {
         return DDERR_INVALIDOBJECT;
+    }
+    dd = surf->dd;
+    hr = check_coop_for_restore(dd);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    if (surf->is_backbuffer != 0u) {
+        return DDERR_IMPLICITLYCREATED;
+    }
+
+    if (surf->is_primary) {
+        DWORD new_w = surf->w;
+        DWORD new_h = surf->h;
+        DWORD i;
+
+        for (i = 0u; i <= surf->backbuffer_count; ++i) {
+            if (surf->flip_chain[i] != NULL && surf->flip_chain[i]->locked != 0u) {
+                return DDERR_SURFACEBUSY;
+            }
+        }
+        if (dd->active_d3d != NULL && dd->active_d3d->in_scene != 0u) {
+            return DDERR_SURFACEBUSY;
+        }
+
+        if (dd_is_exclusive(dd)) {
+            if (surf->primary_had_mode != 0u && dd->mode_set == 0u) {
+                return DDERR_WRONGMODE;
+            }
+            if (dd->mode_set != 0u) {
+                new_w = dd->mode_w;
+                new_h = dd->mode_h;
+            }
+        } else if (surf->backbuffer_count > 0u) {
+            /* Fullscreen flipping chain cannot be restored in DDSCL_NORMAL mode. */
+            return DDERR_WRONGMODE;
+        }
+
+        if (new_w != surf->w || new_h != surf->h) {
+            DWORD *new_bufs[G9DD_MAX_FLIP_CHAIN];
+            DWORD count = surf->backbuffer_count + 1u;
+
+            if (dd->active_d3d != NULL &&
+                (dd->active_d3d->target->w != new_w || dd->active_d3d->target->h != new_h)) {
+                return DDERR_WRONGMODE;
+            }
+            for (i = 0u; i < count; ++i) {
+                G9DDSurface7 *member = surf->flip_chain[i];
+                if (member != NULL && member->depth != NULL &&
+                    (member->depth->w != new_w || member->depth->h != new_h)) {
+                    return DDERR_WRONGMODE;
+                }
+            }
+            for (i = 0u; i < count; ++i) {
+                new_bufs[i] = (DWORD *)GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT,
+                                                   new_w * new_h * (DWORD)sizeof(DWORD));
+                if (new_bufs[i] == NULL) {
+                    DWORD j;
+                    for (j = 0u; j < i; ++j) {
+                        GlobalFree(new_bufs[j]);
+                    }
+                    return DDERR_OUTOFMEMORY;
+                }
+            }
+            if (surf->staging != NULL) {
+                GlobalFree(surf->staging);
+            }
+            surf->staging = new_bufs[0];
+            surf->w = new_w;
+            surf->h = new_h;
+            for (i = 1u; i < count; ++i) {
+                G9DDSurface7 *bb = surf->flip_chain[i];
+                if (bb != NULL) {
+                    if (bb->pixels != NULL) {
+                        GlobalFree(bb->pixels);
+                    }
+                    bb->pixels = new_bufs[i];
+                    bb->w = new_w;
+                    bb->h = new_h;
+                } else {
+                    GlobalFree(new_bufs[i]);
+                }
+            }
+        }
+
+        if (dd->active_d3d != NULL && dd->d3d_gpu_suspended != 0u) {
+            hr = dd_resume_d3d_gpu(dd);
+            if (FAILED(hr)) {
+                return hr;
+            }
+        } else if (dd->active_d3d == NULL && dd->gpu_owner == G9DD_GPU_NONE &&
+                   (surf->lost != 0u || dd->gdi_flipped != 0u)) {
+            if (g_gpu_dd != NULL && g_gpu_dd != dd) {
+                hr = yield_windowed_primary(g_gpu_dd);
+                if (FAILED(hr)) {
+                    return hr;
+                }
+            }
+            if (!g9_begin((unsigned)surf->w, (unsigned)surf->h)) {
+                return DDERR_NODIRECTDRAWHW;
+            }
+            dd->gpu_owner = G9DD_GPU_PRIMARY;
+            dd->gpu_thread = GetCurrentThreadId();
+            dd->gpu_release_pending = 0u;
+            g_gpu_dd = dd;
+        }
+
+        if (surf->lost != 0u) {
+            if (surf->staging != NULL) {
+                zero_bytes(surf->staging, surf->w * surf->h * (DWORD)sizeof(DWORD));
+            }
+            for (i = 1u; i <= surf->backbuffer_count; ++i) {
+                G9DDSurface7 *bb = surf->flip_chain[i];
+                if (bb != NULL) {
+                    if (bb->pixels != NULL) {
+                        zero_bytes(bb->pixels, bb->w * bb->h * (DWORD)sizeof(DWORD));
+                    }
+                    bb->lost = 0u;
+                }
+            }
+            surf->lost = 0u;
+            surf->has_gpu_content = 0u;
+            surf->staging_valid = (dd->gpu_owner == G9DD_GPU_PRIMARY) ? 0u : 1u;
+            surf->staging_dirty = 0u;
+            surf->gdi_surface_idx = 0u;
+        } else if (dd->gpu_owner == G9DD_GPU_PRIMARY) {
+            surf->staging_valid = 0u;
+        }
+        dd->gdi_flipped = 0u;
+        return DD_OK;
+    }
+
+    if (surf->locked != 0u) {
+        return DDERR_SURFACEBUSY;
+    }
+    if (surf->lost != 0u) {
+        if (dd->active_d3d != NULL && dd->active_d3d->target == surf &&
+            dd->d3d_gpu_suspended != 0u) {
+            hr = dd_resume_d3d_gpu(dd);
+            if (FAILED(hr)) {
+                return hr;
+            }
+        }
+        if (surf->pixels != NULL) {
+            zero_bytes(surf->pixels, surf->w * surf->h * (DWORD)sizeof(DWORD));
+        }
+        surf->lost = 0u;
     }
     return DD_OK;
 }
@@ -2222,6 +3452,9 @@ static HRESULT STDMETHODCALLTYPE surf_Unlock(
     flags = surf->lock_flags;
     surf->locked = 0u;
     surf->lock_ptr = NULL;
+    if (surf->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
     if (g9_is565(&surf->pf) && !(flags & DDLOCK_READONLY)) {
         DWORD stride=(surf->w+1u)&~1u;
         for (LONG y=r.top; y<r.bottom; ++y)
@@ -2252,6 +3485,11 @@ static HRESULT STDMETHODCALLTYPE surf_Unlock(
                 return DDERR_GENERIC;
             }
             surf->has_gpu_content = 1u;
+            if (sx == 0u && sy == 0u && bw == surf->w && bh == surf->h) {
+                surf->staging_dirty = 0u;
+            } else {
+                surf->staging_dirty = 1u;
+            }
             if (!present_primary(surf)) {
                 return DDERR_GENERIC;
             }
@@ -2428,12 +3666,14 @@ static HRESULT STDMETHODCALLTYPE surf_GetLOD(IDirectDrawSurface7 *This, LPDWORD 
     return DDERR_UNSUPPORTED;
 }
 
+#if defined(__i386__)
 /* The old descriptor is the prefix of DDSURFACEDESC2 up through the
  * first caps word. Never let a version 7 method write into a smaller buffer. */
 _Static_assert(offsetof(DDSURFACEDESC2, ddsCaps) == offsetof(DDSURFACEDESC, ddsCaps),
                "descriptor caps offsets");
 _Static_assert(offsetof(DDSURFACEDESC2, ddsCaps) + sizeof(DWORD) == sizeof(DDSURFACEDESC),
                "desktop descriptor prefix");
+#endif
 static void init_legacy_views(G9DDSurface7 *surf) {
     surf->v1.lpVtbl = (IDirectDrawSurfaceVtbl *)&legacy1_vt;
     surf->v2.lpVtbl = (IDirectDrawSurface2Vtbl *)&legacy2_vt;
@@ -2624,6 +3864,21 @@ static void normalize_d3d7_hal_caps(D3DDEVICEDESC7 *desc, const GUID *clsid) {
     copy_bytes(&desc->deviceGUID, clsid, (DWORD)sizeof(GUID));
 }
 
+static HRESULT d3ddev_prepare_render(G9DDD3DDevice7 *dev) {
+    G9DirectDraw7 *dd = dev->dd;
+    dd_refresh_focus_state(dd);
+    if (dev->target->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
+    if (dd->d3d_gpu_suspended != 0u) {
+        if (dd->gdi_flipped != 0u && dd->focus_lost == 0u) {
+            return dd_resume_from_gdi(dd);
+        }
+        return DDERR_SURFACELOST;
+    }
+    return D3D_OK;
+}
+
 static ULONG STDMETHODCALLTYPE d3ddev_Release(IDirect3DDevice7 *This) {
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     ULONG remaining;
@@ -2645,10 +3900,11 @@ static ULONG STDMETHODCALLTYPE d3ddev_Release(IDirect3DDevice7 *This) {
             dev->in_scene = 0u;
         }
 
-        /* If primary will outlive this D3D7 device and holds GPU pixels,
+        /* If primary will outlive this D3D7 device and holds live GPU pixels,
          * snapshot before inner->Release() calls g9_end(). */
-        if (dd->primary != NULL && dd->primary == target &&
-            target->refcount > 1 &&
+        if (dd->d3d_gpu_suspended == 0u &&
+            dd->primary != NULL && dd->primary == target &&
+            target->lost == 0u && target->refcount > 1 &&
             (dev->rendered != 0u || target->has_gpu_content != 0u) &&
             dd->fn_d3d_read != NULL && target->staging != NULL) {
             if (gpu_read_rect(target, 0u, 0u, target->w, target->h,
@@ -2662,6 +3918,9 @@ static ULONG STDMETHODCALLTYPE d3ddev_Release(IDirect3DDevice7 *This) {
         }
         if (dd->gpu_owner == G9DD_GPU_D3D) {
             dd->gpu_owner = G9DD_GPU_NONE;
+            dd->gpu_thread = 0u;
+            dd->gpu_release_pending = 0u;
+            dd->d3d_gpu_suspended = 0u;
             if (g_gpu_dd == dd) {
                 g_gpu_dd = NULL;
             }
@@ -2678,16 +3937,20 @@ static ULONG STDMETHODCALLTYPE d3ddev_Release(IDirect3DDevice7 *This) {
             IDirectDrawSurface7_Release(&target->iface);
         }
 
-        /* Re-acquire G9XGPU for the surviving primary surface if still alive. */
-        if (dd->primary != NULL) {
+        /* Re-acquire G9XGPU for the surviving primary surface if still active and not lost. */
+        if (dd->primary != NULL && dd->primary->lost == 0u &&
+            dd->focus_lost == 0u && dd->gdi_flipped == 0u) {
             G9DDSurface7 *prim = dd->primary;
             if (g9_begin((unsigned)prim->w, (unsigned)prim->h)) {
                 dd->gpu_owner = G9DD_GPU_PRIMARY;
+                dd->gpu_thread = GetCurrentThreadId();
+                dd->gpu_release_pending = 0u;
                 g_gpu_dd = dd;
                 if ((restore_primary_pixels || prim->staging_valid != 0u) &&
                     prim->staging != NULL) {
                     if (gpu_blit_tiled(0u, 0u, prim->w, prim->h, prim->staging, prim->w)) {
                         prim->has_gpu_content = 1u;
+                        prim->staging_dirty = 0u;
                     }
                     prim->staging_valid = 0u;
                 }
@@ -2730,6 +3993,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_BeginScene(IDirect3DDevice7 *This) {
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     hr = IDirect3DDevice7_BeginScene(dev->inner);
     if (SUCCEEDED(hr)) {
         dev->in_scene = 1u;
@@ -2744,6 +4009,14 @@ static HRESULT STDMETHODCALLTYPE d3ddev_EndScene(IDirect3DDevice7 *This) {
     if (dev == NULL) {
         return DDERR_INVALIDOBJECT;
     }
+    dd_refresh_focus_state(dev->dd);
+    if (dev->target->lost != 0u || dev->dd->d3d_gpu_suspended != 0u) {
+        if (dev->in_scene != 0u) {
+            (void)IDirect3DDevice7_EndScene(dev->inner);
+            dev->in_scene = 0u;
+        }
+        return DDERR_SURFACELOST;
+    }
     hr = IDirect3DDevice7_EndScene(dev->inner);
     if (FAILED(hr)) {
         return hr;
@@ -2753,6 +4026,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_EndScene(IDirect3DDevice7 *This) {
 
     if (dev->target->is_primary) {
         dev->target->has_gpu_content = 1u;
+        dev->target->staging_dirty = 1u;
         if (!present_primary(dev->target)) {
             return DDERR_GENERIC;
         }
@@ -2791,7 +4065,9 @@ static HRESULT STDMETHODCALLTYPE d3ddev_SetRenderTarget(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     if (dev == NULL) return DDERR_INVALIDOBJECT;
     if (surface == NULL || flags != 0u) return DDERR_INVALIDPARAMS;
+    dd_refresh_focus_state(dev->dd);
     if (surface == &dev->target->iface) {
+        if (dev->target->lost != 0u) return DDERR_SURFACELOST;
         return D3D_OK;
     }
     if (surface_from_iface(surface) == NULL) return DDERR_INVALIDPARAMS;
@@ -2817,6 +4093,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_Clear(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_Clear(dev->inner, count, rects, flags, color, z, stencil);
     if (SUCCEEDED(hr)) {
@@ -2824,6 +4102,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_Clear(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -2946,6 +4225,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawPrimitive(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_DrawPrimitive(dev->inner, pt, fvf, verts, count, flags);
     if (SUCCEEDED(hr)) {
@@ -2953,6 +4234,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawPrimitive(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -2965,6 +4247,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawIndexedPrimitive(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_DrawIndexedPrimitive(dev->inner, pt, fvf, verts, vcount,
                                                indices, icount, flags);
@@ -2973,6 +4257,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawIndexedPrimitive(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -3001,6 +4286,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawPrimitiveStrided(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_DrawPrimitiveStrided(dev->inner, pt, fvf, sd, count, flags);
     if (SUCCEEDED(hr)) {
@@ -3008,6 +4295,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawPrimitiveStrided(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -3020,6 +4308,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawIndexedPrimitiveStrided(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_DrawIndexedPrimitiveStrided(dev->inner, pt, fvf, sd, vcount,
                                                       indices, icount, flags);
@@ -3028,6 +4318,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawIndexedPrimitiveStrided(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -3040,6 +4331,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawPrimitiveVB(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_DrawPrimitiveVB(dev->inner, pt, vb, start, count, flags);
     if (SUCCEEDED(hr)) {
@@ -3047,6 +4340,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawPrimitiveVB(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -3059,6 +4353,8 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawIndexedPrimitiveVB(
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     HRESULT hr;
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    hr = d3ddev_prepare_render(dev);
+    if (FAILED(hr)) return hr;
     if (dev->target->locked != 0u) return DDERR_SURFACEBUSY;
     hr = IDirect3DDevice7_DrawIndexedPrimitiveVB(dev->inner, pt, vb, start, vcount,
                                                  indices, icount, flags);
@@ -3067,6 +4363,7 @@ static HRESULT STDMETHODCALLTYPE d3ddev_DrawIndexedPrimitiveVB(
         dev->dirty_readback = 1u;
         if (dev->target->is_primary) {
             dev->target->has_gpu_content = 1u;
+            dev->target->staging_dirty = 1u;
         }
     }
     return hr;
@@ -3096,6 +4393,14 @@ static HRESULT STDMETHODCALLTYPE d3ddev_SetTexture(
 {
     G9DDD3DDevice7 *dev = d3ddev_from_iface(This);
     if (dev == NULL) return DDERR_INVALIDOBJECT;
+    if (surface != NULL) {
+        G9DDSurface7 *tex = surface_from_iface(surface);
+        HRESULT hr = d3ddev_prepare_render(dev);
+        if (FAILED(hr)) return hr;
+        if (tex != NULL && tex->lost != 0u) {
+            return DDERR_SURFACELOST;
+        }
+    }
     return IDirect3DDevice7_SetTexture(dev->inner, stage, surface);
 }
 
@@ -3384,6 +4689,10 @@ static HRESULT STDMETHODCALLTYPE d3d7_CreateDevice(
     if (target->dd != dd) {
         return DDERR_DEVICEDOESNTOWNSURFACE;
     }
+    dd_refresh_focus_state(dd);
+    if (target->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
     if ((target->caps.dwCaps & DDSCAPS_3DDEVICE) == 0u) {
         return DDERR_INVALIDCAPS;
     }
@@ -3417,6 +4726,8 @@ static HRESULT STDMETHODCALLTYPE d3d7_CreateDevice(
         }
         g9_end();
         dd->gpu_owner = G9DD_GPU_NONE;
+        dd->gpu_thread = 0u;
+        dd->gpu_release_pending = 0u;
         if (g_gpu_dd == dd) {
             g_gpu_dd = NULL;
         }
@@ -3429,6 +4740,8 @@ static HRESULT STDMETHODCALLTYPE d3d7_CreateDevice(
         if (released_primary_gpu && dd->primary != NULL) {
             if (g9_begin((unsigned)dd->primary->w, (unsigned)dd->primary->h)) {
                 dd->gpu_owner = G9DD_GPU_PRIMARY;
+                dd->gpu_thread = GetCurrentThreadId();
+                dd->gpu_release_pending = 0u;
                 g_gpu_dd = dd;
                 if (saved_primary_pixels && dd->primary->staging != NULL) {
                     (void)gpu_blit_tiled(0u, 0u, dd->primary->w, dd->primary->h,
@@ -3443,8 +4756,10 @@ static HRESULT STDMETHODCALLTYPE d3d7_CreateDevice(
         (saved_primary_pixels || dd->primary->staging_valid)) {
         if (dd->primary == target) {
             (void)gpu_blit_tiled(0u, 0u, target->w, target->h, target->staging, target->w);
+            dd->primary->staging_dirty = 0u;
         } else {
             dd->primary->staging_valid = 1u;
+            dd->primary->staging_dirty = 0u;
         }
     }
 
@@ -3470,6 +4785,9 @@ static HRESULT STDMETHODCALLTYPE d3d7_CreateDevice(
 
     dd->active_d3d = wrap;
     dd->gpu_owner = G9DD_GPU_D3D;
+    dd->gpu_thread = GetCurrentThreadId();
+    dd->gpu_release_pending = 0u;
+    dd->d3d_gpu_suspended = 0u;
     g_gpu_dd = dd;
 
     *device = &wrap->iface;
@@ -3596,6 +4914,8 @@ static ULONG STDMETHODCALLTYPE dd_AddRef(IDirectDraw7 *This) {
     return atomic_add_u32(&dd->refcount, 1);
 }
 
+static DWORD compute_used_vidmem(const G9DirectDraw7 *dd);
+
 static ULONG STDMETHODCALLTYPE dd_Release(IDirectDraw7 *This) {
     G9DirectDraw7 *dd = dd_from_iface(This);
     ULONG remaining;
@@ -3606,9 +4926,22 @@ static ULONG STDMETHODCALLTYPE dd_Release(IDirectDraw7 *This) {
     remaining = atomic_add_u32(&dd->refcount, -1);
     if (remaining == 0u) {
         list_remove_dd(dd);
+        dd_restore_mode_internal(dd, 0);
+        dd_subclass_remove(dd);
+        if (dd->owned_device_hwnd != NULL) {
+            if (IsWindow(dd->owned_device_hwnd)) {
+                DestroyWindow(dd->owned_device_hwnd);
+            }
+            dd->owned_device_hwnd = NULL;
+        }
+        if (g_excl_dd == dd) {
+            g_excl_dd = NULL;
+        }
         if (dd->gpu_owner == G9DD_GPU_PRIMARY) {
             g9_end();
             dd->gpu_owner = G9DD_GPU_NONE;
+            dd->gpu_thread = 0u;
+            dd->gpu_release_pending = 0u;
         }
         if (g_gpu_dd == dd) {
             g_gpu_dd = NULL;
@@ -3766,7 +5099,8 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
         if (lpDDSurfaceDesc->dwMipMapCount == 0u) {
             return DDERR_INVALIDPARAMS;
         }
-        if (lpDDSurfaceDesc->dwMipMapCount > 1u) {
+        if (lpDDSurfaceDesc->dwMipMapCount > 1u &&
+            !(lpDDSurfaceDesc->ddsCaps.dwCaps & DDSCAPS_MIPMAP)) {
             return DDERR_NOMIPMAPHW;
         }
     }
@@ -3810,7 +5144,8 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
     if ((caps & DDSCAPS_OVERLAY) != 0u) {
         return DDERR_NOOVERLAYHW;
     }
-    if ((caps & DDSCAPS_MIPMAP) != 0u) {
+    if ((caps & DDSCAPS_MIPMAP) &&
+        (caps & (DDSCAPS_TEXTURE | DDSCAPS_COMPLEX)) != (DDSCAPS_TEXTURE | DDSCAPS_COMPLEX)) {
         return DDERR_NOMIPMAPHW;
     }
     if ((caps & (DDSCAPS_PALETTE | DDSCAPS_ALPHA | DDSCAPS_PRIMARYSURFACELEFT |
@@ -3826,9 +5161,10 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
                                            DDSCAPS_FLIP | DDSCAPS_COMPLEX |
                                            DDSCAPS_3DDEVICE);
         G9DDSurface7 *surf;
-        G9DDSurface7 *bb = NULL;
+        G9DDSurface7 *bbs[G9DD_MAX_BACKBUFFERS];
         DWORD pw, ph;
-        int want_flip = 0;
+        DWORD bb_count = 0u;
+        DWORD used_mem, needed_mem, i;
 
         if ((caps & ~allowed_prim) != 0u) {
             return DDERR_INVALIDCAPS;
@@ -3843,22 +5179,25 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
         if (dd->primary != NULL) {
             return DDERR_PRIMARYSURFACEALREADYEXISTS;
         }
+        dd_refresh_focus_state(dd);
+        if (dd_is_exclusive(dd) && (g_excl_dd != dd || dd->focus_lost != 0u)) {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
         if ((caps & DDSCAPS_FLIP) != 0u) {
             if ((caps & DDSCAPS_COMPLEX) == 0u) {
                 return DDERR_DDSCAPSCOMPLEXREQUIRED;
             }
-            if ((dd->coop_flags & (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) !=
-                (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) {
+            if (!dd_is_exclusive(dd)) {
                 return DDERR_NOEXCLUSIVEMODE;
             }
             if ((flags & DDSD_BACKBUFFERCOUNT) == 0u ||
                 lpDDSurfaceDesc->dwBackBufferCount == 0u) {
                 return DDERR_INVALIDPARAMS;
             }
-            if (lpDDSurfaceDesc->dwBackBufferCount > 1u) {
+            if (lpDDSurfaceDesc->dwBackBufferCount > G9DD_MAX_BACKBUFFERS) {
                 return DDERR_OUTOFVIDEOMEMORY;
             }
-            want_flip = 1;
+            bb_count = lpDDSurfaceDesc->dwBackBufferCount;
         } else if ((flags & DDSD_BACKBUFFERCOUNT) != 0u) {
             return DDERR_INVALIDPARAMS;
         }
@@ -3875,6 +5214,16 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
         }
         if ((caps & DDSCAPS_3DDEVICE) != 0u && !ensure_d3d_module(dd)) {
             return DDERR_NO3D;
+        }
+
+        used_mem = compute_used_vidmem(dd);
+        needed_mem = (1u + bb_count) * pw * ph * 4u;
+        if (used_mem >= G9DD_VIDMEM_TOTAL || needed_mem > G9DD_VIDMEM_TOTAL - used_mem) {
+            return DDERR_OUTOFVIDEOMEMORY;
+        }
+
+        for (i = 0u; i < G9DD_MAX_BACKBUFFERS; ++i) {
+            bbs[i] = NULL;
         }
         {
             int acquired_gpu = 0;
@@ -3908,18 +5257,28 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
                 return DDERR_OUTOFMEMORY;
             }
 
-            if (want_flip) {
+            if (bb_count > 0u) {
                 DWORD bb_caps = (DWORD)(DDSCAPS_BACKBUFFER | DDSCAPS_FLIP | DDSCAPS_COMPLEX |
                                         DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM);
                 if ((caps & DDSCAPS_3DDEVICE) != 0u) {
                     bb_caps |= DDSCAPS_3DDEVICE;
                 }
-                bb = alloc_local_surface(dd, pw, ph, bb_caps, NULL, 1u);
-                if (bb == NULL) {
-                    GlobalFree(surf->staging);
-                    GlobalFree(surf);
-                    if (acquired_gpu) g9_end();
-                    return DDERR_OUTOFMEMORY;
+                for (i = 0u; i < bb_count; ++i) {
+                    bbs[i] = alloc_local_surface(dd, pw, ph, bb_caps, NULL, 1u);
+                    if (bbs[i] == NULL) {
+                        DWORD j;
+                        for (j = 0u; j < i; ++j) {
+                            bbs[j]->flip_primary = NULL;
+                            bbs[j]->flip_index = 0u;
+                            IDirectDrawSurface7_Release(&bbs[j]->iface);
+                        }
+                        GlobalFree(surf->staging);
+                        GlobalFree(surf);
+                        if (acquired_gpu) g9_end();
+                        return DDERR_OUTOFMEMORY;
+                    }
+                    bbs[i]->flip_primary = surf;
+                    bbs[i]->flip_index = 1u + i;
                 }
             }
 
@@ -3933,21 +5292,38 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
             fill_xrgb_pixelformat(&surf->pf);
             surf->caps.dwCaps = (DWORD)(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VIDEOMEMORY |
                                         DDSCAPS_LOCALVIDMEM | DDSCAPS_VISIBLE);
-            if (want_flip) {
+            if (bb_count > 0u) {
                 surf->caps.dwCaps |= (DWORD)(DDSCAPS_FLIP | DDSCAPS_COMPLEX | DDSCAPS_FRONTBUFFER);
             }
             if ((caps & DDSCAPS_3DDEVICE) != 0u) {
                 surf->caps.dwCaps |= DDSCAPS_3DDEVICE;
             }
             surf->is_primary = 1u;
+            surf->primary_had_mode = dd->mode_set;
+            surf->backbuffer_count = bb_count;
+            surf->gdi_surface_idx = 0u;
             surf->staging_valid = acquired_gpu ? 0u : 1u;
-            surf->backbuffer = bb;
+            surf->staging_dirty = 0u;
+            surf->flip_chain[0] = surf;
+            for (i = 0u; i < bb_count; ++i) {
+                surf->flip_chain[1u + i] = bbs[i];
+            }
 
             atomic_add_u32(&dd->refcount, 1);
             list_add_surface(surf);
             dd->primary = surf;
+            if (!dd_is_exclusive(dd)) {
+                int sx = GetSystemMetrics(SM_CXSCREEN);
+                int sy = GetSystemMetrics(SM_CYSCREEN);
+                dd->desktop_w = (sx > 0) ? (DWORD)sx : 640u;
+                dd->desktop_h = (sy > 0) ? (DWORD)sy : 480u;
+                dd->desktop_bpp = get_desktop_bpp();
+                dd->wrong_mode = 0u;
+            }
             if (acquired_gpu) {
                 dd->gpu_owner = G9DD_GPU_PRIMARY;
+                dd->gpu_thread = GetCurrentThreadId();
+                dd->gpu_release_pending = 0u;
                 g_gpu_dd = dd;
             }
         }
@@ -3999,6 +5375,11 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
 
         res_caps = DDSCAPS_OFFSCREENPLAIN;
         if ((caps & DDSCAPS_VIDEOMEMORY) != 0u) {
+            DWORD used_mem = compute_used_vidmem(dd);
+            DWORD needed_mem = w * h * 4u;
+            if (used_mem >= G9DD_VIDMEM_TOTAL || needed_mem > G9DD_VIDMEM_TOTAL - used_mem) {
+                return DDERR_OUTOFVIDEOMEMORY;
+            }
             res_caps |= (DWORD)(DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM);
         } else {
             res_caps |= DDSCAPS_SYSTEMMEMORY;
@@ -4015,10 +5396,10 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
         return DD_OK;
     }
 
-    /* System-memory RGB565 or 32-bit RGB/ARGB texture surface creation (<= 256x256, no mipmaps). */
+    /* A bounded texture chain, with one separately reference-counted surface per level. */
     if ((caps & DDSCAPS_TEXTURE) != 0u) {
-        const DWORD allowed_tex = (DWORD)(DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY |
-                                          DDSCAPS_WRITEONLY);
+        const DWORD mip_caps = (caps & DDSCAPS_MIPMAP) ? DDSCAPS_MIPMAP | DDSCAPS_COMPLEX : 0u;
+        const DWORD allowed_tex = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | DDSCAPS_WRITEONLY | mip_caps;
         const DDPIXELFORMAT *tex_pf = NULL;
         DWORD w, h;
         G9DDSurface7 *surf;
@@ -4054,16 +5435,41 @@ static HRESULT STDMETHODCALLTYPE dd_CreateSurface(
             return DDERR_TOOBIGHEIGHT;
         }
 
-        surf = alloc_local_surface(dd, w, h,
-                                 (DWORD)(DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY),
-                                 tex_pf, 0u);
-        if (surf == NULL) {
-            return DDERR_OUTOFMEMORY;
+        DWORD levels = 1u;
+        if (mip_caps) {
+            for (DWORD dim = w > h ? w : h; dim > 1u; dim >>= 1)
+                ++levels;
+            if (flags & DDSD_MIPMAPCOUNT) {
+                if (lpDDSurfaceDesc->dwMipMapCount > levels)
+                    return DDERR_INVALIDPARAMS;
+                levels = lpDDSurfaceDesc->dwMipMapCount;
+            }
         }
-        surf->caps.dwCaps2 = lpDDSurfaceDesc->ddsCaps.dwCaps2;
-        if (managed) surf->caps.dwCaps = DDSCAPS_TEXTURE;
-        if (flags & DDSD_TEXTURESTAGE)
-            surf->texture_stage = lpDDSurfaceDesc->dwTextureStage + 1u;
+
+        /* Transfer each initial reference to the previous level. Releasing
+         * the root on failure unwinds only the levels already constructed. */
+        G9DDSurface7 **link = &surf;
+        surf = NULL;
+        for (DWORD remaining = levels; remaining; --remaining) {
+            const DWORD placement = managed ? 0u : DDSCAPS_SYSTEMMEMORY;
+            G9DDSurface7 *level = alloc_local_surface(dd, w, h,
+                DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY | mip_caps, tex_pf, 0u);
+            if (!level) {
+                if (surf) IDirectDrawSurface7_Release(&surf->iface);
+                return DDERR_OUTOFMEMORY;
+            }
+            level->caps.dwCaps = DDSCAPS_TEXTURE | placement | mip_caps;
+            level->caps.dwCaps2 = lpDDSurfaceDesc->ddsCaps.dwCaps2;
+            if (remaining != levels)
+                level->caps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
+            if (flags & DDSD_TEXTURESTAGE)
+                level->texture_stage = lpDDSurfaceDesc->dwTextureStage + 1u;
+            if (mip_caps) level->mip_count = remaining;
+            *link = level;
+            link = &level->mip_next;
+            if (w > 1u) w >>= 1;
+            if (h > 1u) h >>= 1;
+        }
         *lplpDDSurface = &surf->iface;
         return DD_OK;
     }
@@ -4087,13 +5493,25 @@ static HRESULT STDMETHODCALLTYPE dd_DuplicateSurface(
     return DDERR_UNSUPPORTED;
 }
 
-static const DWORD g_display_modes[5][2] = {
+#define G9DD_DISPLAY_MODE_COUNT 10u
+
+static const DWORD g_display_modes[G9DD_DISPLAY_MODE_COUNT][2] = {
+    {  320u, 200u },
     {  320u, 240u },
+    {  400u, 300u },
+    {  512u, 384u },
+    {  640u, 400u },
     {  640u, 480u },
     {  800u, 600u },
     { 1024u, 768u },
+    { 1280u, 720u },
     { 1280u, 800u }
 };
+
+static DWORD live_refresh_rate(void) {
+    unsigned t = g9_timing();
+    return (t != 0u) ? (DWORD)(t >> 24) : 0u;
+}
 
 static HRESULT STDMETHODCALLTYPE dd_EnumDisplayModes(
     IDirectDraw7 *This,
@@ -4103,6 +5521,7 @@ static HRESULT STDMETHODCALLTYPE dd_EnumDisplayModes(
     LPDDENUMMODESCALLBACK2 lpEnumModesCallback)
 {
     G9DirectDraw7 *dd = dd_from_iface(This);
+    DWORD live_hz = live_refresh_rate();
     DWORD i;
 
     if (dd == NULL) {
@@ -4118,7 +5537,7 @@ static HRESULT STDMETHODCALLTYPE dd_EnumDisplayModes(
         return DDERR_INVALIDPARAMS;
     }
 
-    for (i = 0u; i < 5u; ++i) {
+    for (i = 0u; i < G9DD_DISPLAY_MODE_COUNT; ++i) {
         DDSURFACEDESC2 m;
         if (lpDDSurfaceDesc != NULL) {
             if ((lpDDSurfaceDesc->dwFlags & DDSD_WIDTH) != 0u &&
@@ -4133,13 +5552,19 @@ static HRESULT STDMETHODCALLTYPE dd_EnumDisplayModes(
                 !is_matching_mode_xrgb_pf(&lpDDSurfaceDesc->ddpfPixelFormat)) {
                 continue;
             }
+            if ((lpDDSurfaceDesc->dwFlags & DDSD_REFRESHRATE) != 0u &&
+                lpDDSurfaceDesc->dwRefreshRate != 0u &&
+                live_hz != 0u &&
+                lpDDSurfaceDesc->dwRefreshRate != live_hz) {
+                continue;
+            }
         }
         zero_bytes(&m, (DWORD)sizeof(m));
         m.dwSize = (DWORD)sizeof(DDSURFACEDESC2);
         m.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
         if ((dwFlags & DDEDM_REFRESHRATES) != 0u) {
             m.dwFlags |= DDSD_REFRESHRATE;
-            m.dwRefreshRate = 0u;
+            m.dwRefreshRate = live_hz;
         }
         m.dwWidth = g_display_modes[i][0];
         m.dwHeight = g_display_modes[i][1];
@@ -4152,6 +5577,107 @@ static HRESULT STDMETHODCALLTYPE dd_EnumDisplayModes(
     return DD_OK;
 }
 
+static int surface_matches_filter(const G9DDSurface7 *surf, const DDSURFACEDESC2 *flt) {
+    if ((flt->dwFlags & DDSD_WIDTH) != 0u && surf->w != flt->dwWidth) {
+        return 0;
+    }
+    if ((flt->dwFlags & DDSD_HEIGHT) != 0u && surf->h != flt->dwHeight) {
+        return 0;
+    }
+    if ((flt->dwFlags & DDSD_CAPS) != 0u &&
+        (surf->caps.dwCaps & flt->ddsCaps.dwCaps) != flt->ddsCaps.dwCaps) {
+        return 0;
+    }
+    if ((flt->dwFlags & DDSD_PIXELFORMAT) != 0u) {
+        if (surf->pf.dwFlags != flt->ddpfPixelFormat.dwFlags ||
+            surf->pf.dwRGBBitCount != flt->ddpfPixelFormat.dwRGBBitCount) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static HRESULT collect_matching_surfaces(
+    G9DirectDraw7 *dd,
+    DWORD dwFlags,
+    const DDSURFACEDESC2 *flt,
+    G9DDSurface7 ***out_arr,
+    DWORD *out_count)
+{
+    const DWORD mode_bits = (DWORD)(DDENUMSURFACES_ALL | DDENUMSURFACES_MATCH | DDENUMSURFACES_NOMATCH);
+    const DWORD allowed = (DWORD)(DDENUMSURFACES_DOESEXIST | DDENUMSURFACES_CANBECREATED | mode_bits);
+    DWORD mode;
+    G9DDSurface7 *cur;
+    G9DDSurface7 **arr = NULL;
+    DWORD count = 0u, idx = 0u;
+
+    *out_arr = NULL;
+    *out_count = 0u;
+
+    if ((dwFlags & ~allowed) != 0u) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if ((dwFlags & DDENUMSURFACES_CANBECREATED) != 0u) {
+        if ((dwFlags & DDENUMSURFACES_DOESEXIST) != 0u) {
+            return DDERR_INVALIDPARAMS;
+        }
+        return DDERR_UNSUPPORTED;
+    }
+    if ((dwFlags & DDENUMSURFACES_DOESEXIST) == 0u) {
+        return DDERR_INVALIDPARAMS;
+    }
+    mode = dwFlags & mode_bits;
+    if (mode != DDENUMSURFACES_ALL &&
+        mode != DDENUMSURFACES_MATCH &&
+        mode != DDENUMSURFACES_NOMATCH) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if (mode == DDENUMSURFACES_ALL) {
+        if (flt != NULL) {
+            return DDERR_INVALIDPARAMS;
+        }
+    } else if (flt == NULL) {
+        return DDERR_INVALIDPARAMS;
+    }
+
+    for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+        if (cur->dd != dd || cur->magic != G9DD_MAGIC_SURF || cur->refcount <= 0) {
+            continue;
+        }
+        if (mode == DDENUMSURFACES_MATCH && !surface_matches_filter(cur, flt)) {
+            continue;
+        }
+        if (mode == DDENUMSURFACES_NOMATCH && surface_matches_filter(cur, flt)) {
+            continue;
+        }
+        ++count;
+    }
+    if (count == 0u) {
+        return DD_OK;
+    }
+
+    arr = (G9DDSurface7 **)GlobalAlloc(GMEM_FIXED, count * (DWORD)sizeof(G9DDSurface7 *));
+    if (arr == NULL) {
+        return DDERR_OUTOFMEMORY;
+    }
+    for (cur = g_live_surfaces; cur != NULL && idx < count; cur = cur->next) {
+        if (cur->dd != dd || cur->magic != G9DD_MAGIC_SURF || cur->refcount <= 0) {
+            continue;
+        }
+        if (mode == DDENUMSURFACES_MATCH && !surface_matches_filter(cur, flt)) {
+            continue;
+        }
+        if (mode == DDENUMSURFACES_NOMATCH && surface_matches_filter(cur, flt)) {
+            continue;
+        }
+        IDirectDrawSurface7_AddRef(&cur->iface);
+        arr[idx++] = cur;
+    }
+    *out_arr = arr;
+    *out_count = idx;
+    return DD_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE dd_EnumSurfaces(
     IDirectDraw7 *This,
     DWORD dwFlags,
@@ -4160,18 +5686,101 @@ static HRESULT STDMETHODCALLTYPE dd_EnumSurfaces(
     LPDDENUMSURFACESCALLBACK7 lpEnumSurfacesCallback)
 {
     G9DirectDraw7 *dd = dd_from_iface(This);
-    (void)dwFlags; (void)lpDDSD; (void)lpContext; (void)lpEnumSurfacesCallback;
+    G9DDSurface7 **arr = NULL;
+    DWORD count = 0u, i;
+    HRESULT hr;
+
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    return DDERR_UNSUPPORTED;
+    if (lpEnumSurfacesCallback == NULL) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if (lpDDSD != NULL && lpDDSD->dwSize != (DWORD)sizeof(DDSURFACEDESC2)) {
+        return DDERR_INVALIDPARAMS;
+    }
+
+    hr = collect_matching_surfaces(dd, dwFlags, lpDDSD, &arr, &count);
+    if (FAILED(hr) || count == 0u) {
+        return hr;
+    }
+    for (i = 0u; i < count; ++i) {
+        DDSURFACEDESC2 desc;
+        fill_surface_desc(arr[i], &desc);
+        if (lpEnumSurfacesCallback(&arr[i]->iface, &desc, lpContext) == DDENUMRET_CANCEL) {
+            DWORD j;
+            for (j = i + 1u; j < count; ++j) {
+                IDirectDrawSurface7_Release(&arr[j]->iface);
+            }
+            break;
+        }
+    }
+    GlobalFree(arr);
+    return DD_OK;
+}
+
+static G9DDSurface7 *dd_current_gdi_surface(G9DirectDraw7 *dd) {
+    if (dd->primary == NULL) {
+        return NULL;
+    }
+    if (dd->primary->backbuffer_count > 0u &&
+        dd->primary->gdi_surface_idx <= dd->primary->backbuffer_count &&
+        dd->primary->flip_chain[dd->primary->gdi_surface_idx] != NULL) {
+        return dd->primary->flip_chain[dd->primary->gdi_surface_idx];
+    }
+    return dd->primary;
 }
 
 static HRESULT STDMETHODCALLTYPE dd_FlipToGDISurface(IDirectDraw7 *This) {
     G9DirectDraw7 *dd = dd_from_iface(This);
+    G9DDSurface7 *prim;
+    DWORD i;
+
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
+    dd_refresh_focus_state(dd);
+    prim = dd->primary;
+    if (prim == NULL) {
+        return DD_OK;
+    }
+    if (prim->lost != 0u) {
+        return DDERR_SURFACELOST;
+    }
+    if (dd->active_d3d != NULL && dd->active_d3d->in_scene != 0u) {
+        return DDERR_SURFACEBUSY;
+    }
+    for (i = 0u; i <= prim->backbuffer_count; ++i) {
+        if (prim->flip_chain[i] != NULL && prim->flip_chain[i]->locked != 0u) {
+            return DDERR_SURFACEBUSY;
+        }
+    }
+
+    if (dd->gpu_owner == G9DD_GPU_PRIMARY && prim->staging_dirty != 0u) {
+        if (!gpu_read_rect(prim, 0u, 0u, prim->w, prim->h,
+                           prim->staging, prim->w, 0u, 0u)) {
+            return DDERR_GENERIC;
+        }
+        prim->staging_dirty = 0u;
+    }
+    if (prim->backbuffer_count > 0u && prim->gdi_surface_idx != 0u) {
+        flip_chain_rotate_left(prim, prim->gdi_surface_idx);
+    }
+    prim->staging_valid = 1u;
+    prim->staging_dirty = 0u;
+
+    /* Drop G9_SHOW scanout lease immediately so GDI dialogs/menus appear. */
+    dd_suspend_gpu(dd);
+    dd->gdi_flipped = 1u;
+
+    if (dd_is_exclusive(dd) && (dd->coop_flags & DDSCL_NOWINDOWCHANGES) == 0u &&
+        dd->hwnd != NULL && IsWindow(dd->hwnd)) {
+        dd->in_wnd_change = 1u;
+        (void)SetWindowPos(dd->hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                           (UINT)(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
+        dd->in_wnd_change = 0u;
+    }
+    (void)present_primary_staging(prim);
     return DD_OK;
 }
 
@@ -4187,7 +5796,8 @@ static DWORD compute_used_vidmem(const G9DirectDraw7 *dd) {
     DWORD used = 0u;
     for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
         if (cur->dd == dd && (cur->caps.dwCaps & DDSCAPS_VIDEOMEMORY) != 0u) {
-            DWORD bytes = cur->w * cur->h * 4u;
+            DWORD bpp_bytes = (cur->caps.dwCaps & DDSCAPS_ZBUFFER) ? 2u : 4u;
+            DWORD bytes = cur->w * cur->h * bpp_bytes;
             if (bytes > G9DD_VIDMEM_TOTAL - used) {
                 return G9DD_VIDMEM_TOTAL;
             }
@@ -4278,12 +5888,45 @@ static HRESULT STDMETHODCALLTYPE dd_GetCaps(
     return DD_OK;
 }
 
+static void fill_display_mode_desc(const G9DirectDraw7 *dd, DDSURFACEDESC2 *out) {
+    DWORD w, h, refresh = 0u;
+
+    if (dd->mode_set != 0u) {
+        w = dd->mode_w;
+        h = dd->mode_h;
+        refresh = dd->mode_refresh;
+    } else if (g_excl_dd != NULL && g_excl_dd->mode_set != 0u && g_excl_dd->focus_lost == 0u) {
+        w = g_excl_dd->mode_w;
+        h = g_excl_dd->mode_h;
+        refresh = g_excl_dd->mode_refresh;
+    } else {
+        int sx = GetSystemMetrics(SM_CXSCREEN);
+        int sy = GetSystemMetrics(SM_CYSCREEN);
+        w = (sx > 0) ? (DWORD)sx : 640u;
+        h = (sy > 0) ? (DWORD)sy : 480u;
+    }
+    if (refresh == 0u) {
+        refresh = live_refresh_rate();
+    }
+
+    zero_bytes(out, (DWORD)sizeof(*out));
+    out->dwSize = (DWORD)sizeof(DDSURFACEDESC2);
+    out->dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
+    if (refresh != 0u) {
+        out->dwFlags |= DDSD_REFRESHRATE;
+        out->dwRefreshRate = refresh;
+    }
+    out->dwWidth = w;
+    out->dwHeight = h;
+    out->lPitch = (LONG)(w * 4u);
+    fill_xrgb_pixelformat(&out->ddpfPixelFormat);
+}
+
 static HRESULT STDMETHODCALLTYPE dd_GetDisplayMode(
     IDirectDraw7 *This,
     LPDDSURFACEDESC2 lpDDSurfaceDesc)
 {
     G9DirectDraw7 *dd = dd_from_iface(This);
-    DWORD w, h;
 
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
@@ -4291,20 +5934,7 @@ static HRESULT STDMETHODCALLTYPE dd_GetDisplayMode(
     if (lpDDSurfaceDesc == NULL || lpDDSurfaceDesc->dwSize != (DWORD)sizeof(DDSURFACEDESC2)) {
         return DDERR_INVALIDPARAMS;
     }
-    if (dd->primary != NULL) {
-        w = dd->primary->w;
-        h = dd->primary->h;
-    } else {
-        get_default_primary_size(dd, &w, &h);
-    }
-
-    zero_bytes(lpDDSurfaceDesc, (DWORD)sizeof(*lpDDSurfaceDesc));
-    lpDDSurfaceDesc->dwSize = (DWORD)sizeof(DDSURFACEDESC2);
-    lpDDSurfaceDesc->dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
-    lpDDSurfaceDesc->dwWidth = w;
-    lpDDSurfaceDesc->dwHeight = h;
-    lpDDSurfaceDesc->lPitch = (LONG)(w * 4u);
-    fill_xrgb_pixelformat(&lpDDSurfaceDesc->ddpfPixelFormat);
+    fill_display_mode_desc(dd, lpDDSurfaceDesc);
     return DD_OK;
 }
 
@@ -4330,6 +5960,8 @@ static HRESULT STDMETHODCALLTYPE dd_GetGDISurface(
     LPDIRECTDRAWSURFACE7 *lplpGDIDDSurface)
 {
     G9DirectDraw7 *dd = dd_from_iface(This);
+    G9DDSurface7 *gdi;
+
     if (lplpGDIDDSurface != NULL) {
         *lplpGDIDDSurface = NULL;
     }
@@ -4339,11 +5971,12 @@ static HRESULT STDMETHODCALLTYPE dd_GetGDISurface(
     if (lplpGDIDDSurface == NULL) {
         return DDERR_INVALIDPARAMS;
     }
-    if (dd->primary == NULL) {
+    gdi = dd_current_gdi_surface(dd);
+    if (gdi == NULL) {
         return DDERR_NOTFOUND;
     }
-    atomic_add_u32(&dd->primary->refcount, 1);
-    *lplpGDIDDSurface = &dd->primary->iface;
+    atomic_add_u32(&gdi->refcount, 1);
+    *lplpGDIDDSurface = &gdi->iface;
     return DD_OK;
 }
 
@@ -4402,9 +6035,10 @@ static HRESULT STDMETHODCALLTYPE dd_RestoreDisplayMode(IDirectDraw7 *This) {
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    dd->mode_set = 0u;
-    dd->mode_w = 0u;
-    dd->mode_h = 0u;
+    if (dd->active_d3d != NULL && dd->active_d3d->in_scene != 0u) {
+        return DDERR_SURFACEBUSY;
+    }
+    dd_restore_mode_internal(dd, 1);
     return DD_OK;
 }
 
@@ -4416,25 +6050,51 @@ static HRESULT STDMETHODCALLTYPE dd_SetCooperativeLevel(
     const DWORD allowed = (DWORD)(DDSCL_NORMAL | DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN |
                                   DDSCL_ALLOWREBOOT | DDSCL_NOWINDOWCHANGES |
                                   DDSCL_ALLOWMODEX | DDSCL_MULTITHREADED |
-                                  DDSCL_FPUSETUP | DDSCL_FPUPRESERVE);
-    const DWORD unsupported = (DWORD)(DDSCL_SETFOCUSWINDOW |
-                                      DDSCL_SETDEVICEWINDOW | DDSCL_CREATEDEVICEWINDOW);
+                                  DDSCL_FPUSETUP | DDSCL_FPUPRESERVE |
+                                  DDSCL_SETFOCUSWINDOW | DDSCL_SETDEVICEWINDOW |
+                                  DDSCL_CREATEDEVICEWINDOW);
     G9DirectDraw7 *dd = dd_from_iface(This);
-    int is_normal, is_excl, is_fs;
+    int is_normal, is_excl, is_fs, is_focus, is_dev, is_create_dev;
 
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    if ((dwFlags & unsupported) != 0u) {
-        return DDERR_UNSUPPORTED;
-    }
     if ((dwFlags & ~allowed) != 0u) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if ((dwFlags & DDSCL_FPUSETUP) != 0u && (dwFlags & DDSCL_FPUPRESERVE) != 0u) {
         return DDERR_INVALIDPARAMS;
     }
 
     is_normal = (dwFlags & DDSCL_NORMAL) != 0u;
     is_excl = (dwFlags & DDSCL_EXCLUSIVE) != 0u;
     is_fs = (dwFlags & DDSCL_FULLSCREEN) != 0u;
+    is_focus = (dwFlags & DDSCL_SETFOCUSWINDOW) != 0u;
+    is_dev = (dwFlags & DDSCL_SETDEVICEWINDOW) != 0u;
+    is_create_dev = (dwFlags & DDSCL_CREATEDEVICEWINDOW) != 0u;
+
+    if (is_focus && (is_dev || is_create_dev)) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if (is_dev && is_create_dev) {
+        return DDERR_INVALIDPARAMS;
+    }
+
+    /* Standalone DDSCL_SETFOCUSWINDOW registers the focus window prior to
+     * DDSCL_SETDEVICEWINDOW or DDSCL_CREATEDEVICEWINDOW. */
+    if (is_focus && !is_normal && !is_excl && !is_fs) {
+        if ((dwFlags & DDSCL_ALLOWMODEX) != 0u) {
+            return DDERR_INVALIDPARAMS;
+        }
+        if (hWnd == NULL || !IsWindow(hWnd)) {
+            return DDERR_INVALIDPARAMS;
+        }
+        if (dd->focus_hwnd != NULL && dd->focus_hwnd != hWnd) {
+            return DDERR_HWNDALREADYSET;
+        }
+        dd->focus_hwnd = hWnd;
+        return DD_OK;
+    }
 
     if (is_normal && (is_excl || is_fs)) {
         return DDERR_INVALIDPARAMS;
@@ -4445,21 +6105,111 @@ static HRESULT STDMETHODCALLTYPE dd_SetCooperativeLevel(
     if ((dwFlags & DDSCL_ALLOWMODEX) != 0u && !(is_excl && is_fs)) {
         return DDERR_INVALIDPARAMS;
     }
-    if (is_excl && (hWnd == NULL || !IsWindow(hWnd))) {
-        return DDERR_INVALIDPARAMS;
-    }
-    if (hWnd != NULL && !IsWindow(hWnd)) {
+    if (is_create_dev && !(is_excl && is_fs)) {
         return DDERR_INVALIDPARAMS;
     }
 
-    if (is_normal) {
+    if (is_dev) {
+        if (dd->focus_hwnd == NULL || !IsWindow(dd->focus_hwnd)) {
+            return DDERR_NOFOCUSWINDOW;
+        }
+        if (hWnd == NULL || !IsWindow(hWnd)) {
+            return DDERR_INVALIDPARAMS;
+        }
+    } else if (is_create_dev) {
+        if (dd->focus_hwnd == NULL || !IsWindow(dd->focus_hwnd)) {
+            return DDERR_NOFOCUSWINDOW;
+        }
+        if (hWnd != NULL && !IsWindow(hWnd)) {
+            return DDERR_INVALIDPARAMS;
+        }
+    } else {
+        if (is_excl && (hWnd == NULL || !IsWindow(hWnd))) {
+            return DDERR_INVALIDPARAMS;
+        }
+        if (hWnd != NULL && !IsWindow(hWnd)) {
+            return DDERR_INVALIDPARAMS;
+        }
+    }
+
+    if (is_excl && is_fs) {
+        HWND new_focus = (is_dev || is_create_dev) ? dd->focus_hwnd : hWnd;
+        HWND new_dev;
+
+        if (g_excl_dd != NULL && g_excl_dd != dd) {
+            HWND other_fw = dd_effective_focus_hwnd(g_excl_dd);
+            if (other_fw != NULL && !IsWindow(other_fw)) {
+                dd_handle_window_destroy(g_excl_dd);
+            } else {
+                return DDERR_EXCLUSIVEMODEALREADYSET;
+            }
+        }
+        if (dd_is_exclusive(dd) && dd_effective_focus_hwnd(dd) != new_focus) {
+            return DDERR_HWNDALREADYSET;
+        }
+
+        if (is_create_dev) {
+            if (dd->owned_device_hwnd == NULL || !IsWindow(dd->owned_device_hwnd)) {
+                dd->owned_device_hwnd = CreateWindowExA(
+                    0u, "STATIC", "Glass9xDD", (DWORD)WS_POPUP,
+                    0, 0, 640, 480, new_focus, NULL, g_ddraw_hinst, NULL);
+                if (dd->owned_device_hwnd == NULL) {
+                    return DDERR_GENERIC;
+                }
+            }
+            new_dev = dd->owned_device_hwnd;
+        } else {
+            new_dev = hWnd;
+        }
+
+        dd->focus_hwnd = new_focus;
+        dd->hwnd = new_dev;
+        dd->coop_flags = dwFlags;
+        dd->coop_set = 1u;
+        dd->focus_lost = 0u;
+        dd->wrong_mode = 0u;
+        dd->gdi_flipped = 0u;
+        g_excl_dd = dd;
+
+        dd_subclass_install(dd, new_focus);
+        if ((dwFlags & DDSCL_NOWINDOWCHANGES) == 0u) {
+            dd_save_window_state(dd);
+            if (IsWindowVisible(new_dev)) {
+                dd_apply_fullscreen_window(dd);
+            }
+        }
+        return DD_OK;
+    }
+
+    /* DDSCL_NORMAL (windowed) */
+    if (dd_is_exclusive(dd)) {
+        dd_restore_mode_internal(dd, 1);
+        dd_subclass_remove(dd);
+        if (dd->owned_device_hwnd != NULL) {
+            if (IsWindow(dd->owned_device_hwnd)) {
+                DestroyWindow(dd->owned_device_hwnd);
+            }
+            dd->owned_device_hwnd = NULL;
+        }
+        if (g_excl_dd == dd) {
+            g_excl_dd = NULL;
+        }
+        dd->focus_lost = 0u;
+        dd->focus_observed = 0u;
+        dd->gdi_flipped = 0u;
+    } else {
         dd->mode_set = 0u;
         dd->mode_w = 0u;
         dd->mode_h = 0u;
+        dd->mode_refresh = 0u;
     }
     dd->hwnd = hWnd;
+    /* Normal cooperation uses hwnd as an implicit fallback. Only an
+     * explicitly registered focus window can block a new registration. */
+    dd->focus_hwnd = is_dev ? dd->focus_hwnd : NULL;
     dd->coop_flags = dwFlags;
     dd->coop_set = 1u;
+    dd->wrong_mode = 0u;
     return DD_OK;
 }
 
@@ -4472,13 +6222,15 @@ static HRESULT STDMETHODCALLTYPE dd_SetDisplayMode(
     DWORD dwFlags)
 {
     G9DirectDraw7 *dd = dd_from_iface(This);
-    (void)dwRefreshRate;
+    G9DDSurface7 *cur;
+    DWORD live_hz;
+    int mode_changed;
 
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    if ((dd->coop_flags & (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) !=
-        (DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) {
+    dd_refresh_focus_state(dd);
+    if (!dd_is_exclusive(dd) || g_excl_dd != dd || dd->focus_lost != 0u) {
         return DDERR_NOEXCLUSIVEMODE;
     }
     if (dwFlags != 0u) {
@@ -4492,9 +6244,53 @@ static HRESULT STDMETHODCALLTYPE dd_SetDisplayMode(
         return DDERR_INVALIDMODE;
     }
 
+    live_hz = live_refresh_rate();
+    if (dwRefreshRate != 0u) {
+        if (live_hz != 0u && dwRefreshRate != live_hz) {
+            return DDERR_UNSUPPORTEDMODE;
+        }
+        if (live_hz == 0u && dwRefreshRate != 60u) {
+            return DDERR_UNSUPPORTEDMODE;
+        }
+    }
+
+    if (dd->active_d3d != NULL && dd->active_d3d->in_scene != 0u) {
+        return DDERR_SURFACEBUSY;
+    }
+    for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+        if (cur->dd == dd && cur->locked != 0u) {
+            return DDERR_LOCKEDSURFACES;
+        }
+    }
+
+    mode_changed = (dd->mode_set == 0u ||
+                    dd->mode_w != dwWidth ||
+                    dd->mode_h != dwHeight ||
+                    dd->mode_refresh != dwRefreshRate) ? 1 : 0;
+
     dd->mode_w = dwWidth;
     dd->mode_h = dwHeight;
+    dd->mode_refresh = dwRefreshRate;
     dd->mode_set = 1u;
+    dd->wrong_mode = 0u;
+    dd->gdi_flipped = 0u;
+
+    if (mode_changed) {
+        int has_vidmem = 0;
+        for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+            if (cur->dd == dd && (cur->caps.dwCaps & DDSCAPS_VIDEOMEMORY) != 0u) {
+                has_vidmem = 1;
+                break;
+            }
+        }
+        if (has_vidmem) {
+            dd_mark_vidmem_surfaces_lost(dd);
+            dd_suspend_gpu(dd);
+        }
+    }
+
+    dd_try_cds_mode(dd, dwWidth, dwHeight, dwBPP, dwRefreshRate);
+    dd_apply_fullscreen_window(dd);
     return DD_OK;
 }
 
@@ -4539,10 +6335,28 @@ static HRESULT STDMETHODCALLTYPE dd_GetAvailableVidMem(
         return DDERR_INVALIDPARAMS;
     }
     if ((lpDDCaps->dwCaps & (DDSCAPS_NONLOCALVIDMEM | DDSCAPS_OVERLAY |
-                             DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE)) != 0u ||
+                             DDSCAPS_TEXTURE)) != 0u ||
         (lpDDCaps->dwCaps2 & (DDSCAPS2_CUBEMAP | DDSCAPS2_VOLUME)) != 0u) {
         if (lpdwTotal != NULL) *lpdwTotal = 0u;
         if (lpdwFree != NULL) *lpdwFree = 0u;
+        return DD_OK;
+    }
+    if ((lpDDCaps->dwCaps & DDSCAPS_ZBUFFER) != 0u) {
+        DWORD z_used = 0u;
+        const G9DDSurface7 *cur;
+        if (!ensure_d3d_module(dd)) {
+            if (lpdwTotal != NULL) *lpdwTotal = 0u;
+            if (lpdwFree != NULL) *lpdwFree = 0u;
+            return DD_OK;
+        }
+        for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+            if (cur->dd == dd && (cur->caps.dwCaps & DDSCAPS_ZBUFFER) != 0u) {
+                DWORD zb = cur->w * cur->h * 2u;
+                z_used = (zb > G9DD_ZBUF_VIDMEM - z_used) ? G9DD_ZBUF_VIDMEM : (z_used + zb);
+            }
+        }
+        if (lpdwTotal != NULL) *lpdwTotal = G9DD_ZBUF_VIDMEM;
+        if (lpdwFree != NULL) *lpdwFree = (z_used < G9DD_ZBUF_VIDMEM) ? (G9DD_ZBUF_VIDMEM - z_used) : 0u;
         return DD_OK;
     }
     used = compute_used_vidmem(dd);
@@ -4562,20 +6376,59 @@ static HRESULT STDMETHODCALLTYPE dd_GetSurfaceFromDC(
     LPDIRECTDRAWSURFACE7 *pSurf)
 {
     G9DirectDraw7 *dd = dd_from_iface(This);
-    (void)hdc;
+    G9DDSurface7 *cur;
+
     if (pSurf != NULL) {
         *pSurf = NULL;
     }
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    return DDERR_UNSUPPORTED;
+    if (hdc == NULL || pSurf == NULL) {
+        return DDERR_INVALIDPARAMS;
+    }
+    for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+        if (cur->dd == dd && cur->locked != 0u && cur->texture_dc == hdc) {
+            IDirectDrawSurface7_AddRef(&cur->iface);
+            *pSurf = &cur->iface;
+            return DD_OK;
+        }
+    }
+    return DDERR_NOTFOUND;
 }
 
 static HRESULT STDMETHODCALLTYPE dd_RestoreAllSurfaces(IDirectDraw7 *This) {
     G9DirectDraw7 *dd = dd_from_iface(This);
+    G9DDSurface7 *cur;
+    HRESULT hr;
+
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
+    }
+    hr = check_coop_for_restore(dd);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    if (dd->primary != NULL) {
+        hr = surf_Restore(&dd->primary->iface);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    for (cur = g_live_surfaces; cur != NULL; cur = cur->next) {
+        if (cur->dd == dd && !cur->is_primary && !cur->is_backbuffer && cur->lost != 0u) {
+            hr = surf_Restore(&cur->iface);
+            if (FAILED(hr)) {
+                return hr;
+            }
+        }
+    }
+    if (dd->primary == NULL && dd->active_d3d != NULL && dd->d3d_gpu_suspended != 0u) {
+        hr = dd_resume_d3d_gpu(dd);
+        if (FAILED(hr)) {
+            return hr;
+        }
     }
     return DD_OK;
 }
@@ -4584,6 +6437,22 @@ static HRESULT STDMETHODCALLTYPE dd_TestCooperativeLevel(IDirectDraw7 *This) {
     G9DirectDraw7 *dd = dd_from_iface(This);
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
+    }
+    dd_refresh_focus_state(dd);
+    if (dd_is_exclusive(dd)) {
+        if (g_excl_dd != dd || dd->focus_lost != 0u) {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+        if (dd->wrong_mode != 0u) {
+            return DDERR_WRONGMODE;
+        }
+        return DD_OK;
+    }
+    if (g_excl_dd != NULL && g_excl_dd != dd && g_excl_dd->focus_lost == 0u) {
+        return DDERR_EXCLUSIVEMODEALREADYSET;
+    }
+    if (dd->wrong_mode != 0u) {
+        return DDERR_WRONGMODE;
     }
     return DD_OK;
 }
@@ -4804,6 +6673,7 @@ static HRESULT STDMETHODCALLTYPE dd1_EnumDisplayModes(
     LPDDENUMMODESCALLBACK lpEnumModesCallback)
 {
     G9DirectDraw7 *dd = dd_from_dd1(This);
+    DWORD live_hz = live_refresh_rate();
     DWORD i;
 
     if (dd == NULL) {
@@ -4819,7 +6689,7 @@ static HRESULT STDMETHODCALLTYPE dd1_EnumDisplayModes(
         return DDERR_INVALIDPARAMS;
     }
 
-    for (i = 0u; i < 5u; ++i) {
+    for (i = 0u; i < G9DD_DISPLAY_MODE_COUNT; ++i) {
         DDSURFACEDESC m;
         if (lpDDSurfaceDesc != NULL) {
             if ((lpDDSurfaceDesc->dwFlags & DDSD_WIDTH) != 0u &&
@@ -4834,13 +6704,19 @@ static HRESULT STDMETHODCALLTYPE dd1_EnumDisplayModes(
                 !is_matching_mode_xrgb_pf(&lpDDSurfaceDesc->ddpfPixelFormat)) {
                 continue;
             }
+            if ((lpDDSurfaceDesc->dwFlags & DDSD_REFRESHRATE) != 0u &&
+                lpDDSurfaceDesc->dwRefreshRate != 0u &&
+                live_hz != 0u &&
+                lpDDSurfaceDesc->dwRefreshRate != live_hz) {
+                continue;
+            }
         }
         zero_bytes(&m, (DWORD)sizeof(m));
         m.dwSize = (DWORD)sizeof(DDSURFACEDESC);
         m.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
         if ((dwFlags & DDEDM_REFRESHRATES) != 0u) {
             m.dwFlags |= DDSD_REFRESHRATE;
-            m.dwRefreshRate = 0u;
+            m.dwRefreshRate = live_hz;
         }
         m.dwWidth = g_display_modes[i][0];
         m.dwHeight = g_display_modes[i][1];
@@ -4861,11 +6737,48 @@ static HRESULT STDMETHODCALLTYPE dd1_EnumSurfaces(
     LPDDENUMSURFACESCALLBACK lpEnumSurfacesCallback)
 {
     G9DirectDraw7 *dd = dd_from_dd1(This);
-    (void)dwFlags; (void)lpDDSD; (void)lpContext; (void)lpEnumSurfacesCallback;
+    DDSURFACEDESC2 flt2;
+    const DDSURFACEDESC2 *flt_ptr = NULL;
+    G9DDSurface7 **arr = NULL;
+    DWORD count = 0u, i;
+    HRESULT hr;
+
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    return DDERR_UNSUPPORTED;
+    if (lpEnumSurfacesCallback == NULL) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if (lpDDSD != NULL) {
+        if (lpDDSD->dwSize != (DWORD)sizeof(DDSURFACEDESC)) {
+            return DDERR_INVALIDPARAMS;
+        }
+        zero_bytes(&flt2, (DWORD)sizeof(flt2));
+        copy_bytes(&flt2, lpDDSD, (DWORD)sizeof(DDSURFACEDESC));
+        flt2.dwSize = (DWORD)sizeof(flt2);
+        flt_ptr = &flt2;
+    }
+
+    hr = collect_matching_surfaces(dd, dwFlags, flt_ptr, &arr, &count);
+    if (FAILED(hr) || count == 0u) {
+        return hr;
+    }
+    for (i = 0u; i < count; ++i) {
+        DDSURFACEDESC2 full;
+        DDSURFACEDESC desc;
+        fill_surface_desc(arr[i], &full);
+        copy_bytes(&desc, &full, (DWORD)sizeof(DDSURFACEDESC));
+        desc.dwSize = (DWORD)sizeof(DDSURFACEDESC);
+        if (lpEnumSurfacesCallback(&arr[i]->v1, &desc, lpContext) == DDENUMRET_CANCEL) {
+            DWORD j;
+            for (j = i + 1u; j < count; ++j) {
+                IDirectDrawSurface7_Release(&arr[j]->iface);
+            }
+            break;
+        }
+    }
+    GlobalFree(arr);
+    return DD_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE dd1_FlipToGDISurface(IDirectDraw *This) {
@@ -4893,7 +6806,7 @@ static HRESULT STDMETHODCALLTYPE dd1_GetDisplayMode(
     LPDDSURFACEDESC lpDDSurfaceDesc)
 {
     G9DirectDraw7 *dd = dd_from_dd1(This);
-    DWORD w, h;
+    DDSURFACEDESC2 full;
 
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
@@ -4901,20 +6814,9 @@ static HRESULT STDMETHODCALLTYPE dd1_GetDisplayMode(
     if (lpDDSurfaceDesc == NULL || lpDDSurfaceDesc->dwSize != (DWORD)sizeof(DDSURFACEDESC)) {
         return DDERR_INVALIDPARAMS;
     }
-    if (dd->primary != NULL) {
-        w = dd->primary->w;
-        h = dd->primary->h;
-    } else {
-        get_default_primary_size(dd, &w, &h);
-    }
-
-    zero_bytes(lpDDSurfaceDesc, (DWORD)sizeof(*lpDDSurfaceDesc));
+    fill_display_mode_desc(dd, &full);
+    copy_bytes(lpDDSurfaceDesc, &full, (DWORD)sizeof(DDSURFACEDESC));
     lpDDSurfaceDesc->dwSize = (DWORD)sizeof(DDSURFACEDESC);
-    lpDDSurfaceDesc->dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
-    lpDDSurfaceDesc->dwWidth = w;
-    lpDDSurfaceDesc->dwHeight = h;
-    lpDDSurfaceDesc->lPitch = (LONG)(w * 4u);
-    fill_xrgb_pixelformat(&lpDDSurfaceDesc->ddpfPixelFormat);
     return DD_OK;
 }
 
@@ -4935,14 +6837,24 @@ static HRESULT STDMETHODCALLTYPE dd1_GetGDISurface(
     LPDIRECTDRAWSURFACE *lplpGDIDDSurface)
 {
     G9DirectDraw7 *dd = dd_from_dd1(This);
+    G9DDSurface7 *gdi;
+
     if (lplpGDIDDSurface != NULL) {
         *lplpGDIDDSurface = NULL;
     }
     if (dd == NULL) {
         return DDERR_INVALIDOBJECT;
     }
-    /* Truthful: never return a v7 surface pointer through a v1 out-parameter. */
-    return DDERR_UNSUPPORTED;
+    if (lplpGDIDDSurface == NULL) {
+        return DDERR_INVALIDPARAMS;
+    }
+    gdi = dd_current_gdi_surface(dd);
+    if (gdi == NULL) {
+        return DDERR_NOTFOUND;
+    }
+    atomic_add_u32(&gdi->refcount, 1);
+    *lplpGDIDDSurface = &gdi->v1;
+    return DD_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE dd1_GetMonitorFrequency(
@@ -5259,15 +7171,31 @@ HRESULT WINAPI DirectDrawEnumerateExW(
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_data_anchor ^= 1u;
+        g_ddraw_hinst = hinst;
         DisableThreadLibraryCalls(hinst);
     } else if (reason == DLL_PROCESS_DETACH) {
-        /* Only touch G9XGPU.DLL on explicit FreeLibrary (reserved == NULL). */
-        if (reserved == NULL && g_gpu_dd != NULL) {
-            if (g_gpu_dd->gpu_owner == G9DD_GPU_PRIMARY) {
-                g9_end();
-                g_gpu_dd->gpu_owner = G9DD_GPU_NONE;
+        /* Only touch G9XGPU.DLL / window state on explicit FreeLibrary (reserved == NULL). */
+        if (reserved == NULL) {
+            G9DirectDraw7 *cur;
+            for (cur = g_live_dds; cur != NULL; cur = cur->next) {
+                dd_restore_cds_mode(cur);
+                dd_restore_window_state(cur);
+                dd_subclass_remove(cur);
+                if (cur->owned_device_hwnd != NULL && IsWindow(cur->owned_device_hwnd)) {
+                    DestroyWindow(cur->owned_device_hwnd);
+                    cur->owned_device_hwnd = NULL;
+                }
             }
-            g_gpu_dd = NULL;
+            g_excl_dd = NULL;
+            if (g_gpu_dd != NULL) {
+                if (g_gpu_dd->gpu_owner == G9DD_GPU_PRIMARY) {
+                    g9_end();
+                    g_gpu_dd->gpu_owner = G9DD_GPU_NONE;
+                    g_gpu_dd->gpu_thread = 0u;
+                    g_gpu_dd->gpu_release_pending = 0u;
+                }
+                g_gpu_dd = NULL;
+            }
         }
     }
     return TRUE;

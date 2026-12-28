@@ -90,12 +90,21 @@ How Win95/98/98SE/Me loads and dispatches them:
    - Maximum window client area `640x480` (`GLTEST.EXE` uses `320x240` with
      `CS_OWNDC` and `AdjustWindowRect`).
    - Opaque 24-bit RGB with 16-bit depth and all eight depth comparisons.
-     Source-alpha, additive, inverse-source-color and overwrite modes work
-     with single-stage 2D textures, affine UV and nearest sampling.
-   - The [shared implementation](../gl/) provides vertex arrays, lighting,
-     fog, alpha testing, raster operations, points and lines. Maximum texture
-     dimensions are 256 by 256. Stencil, linear filtering, mipmaps, display
-     lists, layer planes and WGL font lists remain unsupported.
+     Source-alpha, additive, inverse-source-color, multiply (`GL_DST_COLOR`/
+     `GL_ZERO` & `GL_ZERO`/`GL_SRC_COLOR`), and overwrite modes work with
+     single-stage 1D and 2D textures, perspective-correct UV, point/bilinear
+     filtering, and nearest-level mipmaps.
+   - The [shared implementation](../gl/) exports all 336 core OpenGL 1.1
+     functions (plus 25 WGL functions in `OPENGL32.DLL`, including TrueType
+     `wglUseFontBitmapsA`/`W` via `GDI32!GetGlyphOutlineA`), covering typed
+     overloads, `GL_TEXTURE` matrix & `glTexGen`, 6 user clip planes,
+     `GL_COLOR_MATERIAL`, `glColorMask`, `glPolygonMode`, `glPolygonOffset`,
+     `GL_COLOR_LOGIC_OP`, full pixel store/transfer/maps/zoom, `glCopyPixels`,
+     display lists, 1D/2D Bezier evaluators, and `GL_SELECT`/`GL_FEEDBACK`.
+   - Stencil buffer, accumulation buffer, depth/stencil pixel readback,
+     trilinear mipmaps, `GL_DECAL`/`GL_BLEND` texenv, anti-aliased smoothing,
+     multi-context, layer planes, and `wglUseFontOutlines*` remain unsupported
+     and fail closed.
 3. **Win9x `KnownDLLs` / pre-loaded system `OPENGL32.DLL` caveat**:
    - On a stock Win95/98/98SE/Me guest, `OPENGL32` is not in `KnownDLLs` and
      Explorer does not load `OPENGL32.DLL`. If an altered guest adds `OPENGL32`
@@ -204,8 +213,8 @@ Written automatically beside `GLTEST.EXE` (unless `/nofile`), CRLF ASCII:
   no circular `GDI32 <-> OPENGL32` recursion, and negative mutation checks
   (`GL_MODULATE` -> exit `14`, `GL_LEQUAL` -> exit `16`, disabled `GL_BLEND` ->
   exit `17`).
-- **Pending on-device / Win9x guest E2E run (parent staging / J516c)**:
-  Staging `GLTEST.EXE`, `OPENGL32.DLL`, and `G9XGPU.DLL` together on a live
-  Windows 95/98SE/Me guest with AuroraCSM G9R1 active to verify live Win9x
-  loader search, real Win9x `GDI32.DLL` forwarding, COM1 serial capture, and
-  `GLTEST.TXT` benchmark timings.
+- **J516c verification**. Windows 95 OSR2, 98 SE and Me ran the standard
+  GL client and the optional 80-check compatibility pass on a disposable
+  system-directory lab image. The [hardware results](../../../docs/j516c-desktop.md#extended-desktop-and-graphics-verification)
+  use serial and AGX evidence. No benchmark text files were exported from
+  the networked guests.

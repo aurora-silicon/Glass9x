@@ -9,9 +9,13 @@ all: build/QUALITY.EXE build/GLGAME.EXE build/DXGAME.EXE build/G9XGFX.EXE build/
 gl d3d ddraw compat: build/libg9xgpu.a
 	$(MAKE) -C $@ CC="$(CC32)" verify
 
-build/G9XGPU.DLL: g9xgpu.c g9xgpu.h g9xgpu.def protocol.h ../../tools/j516c/identity.c ../../tools/j516c/identity.h Makefile
-	mkdir -p build
-	$(CC32) $(FLAGS) -shared -Wl,--entry,_DllMainCRTStartup@12,--out-implib,build/libg9xgpu.a \
+# Keep serial diagnostics separate from the packaged client transport.
+# MinGW hashes the output path. Preserve the lab transport's preferred
+# image base when building it in the diagnostic subdirectory.
+build/game-lab/G9XGPU.DLL: TRACE_FLAGS = -DG9_TRACE_SWAPS -Wl,--image-base,0x6f240000
+build/game-lab/G9XGPU.DLL build/G9XGPU.DLL: g9xgpu.c g9xgpu.h g9xgpu.def protocol.h ../../tools/j516c/identity.c ../../tools/j516c/identity.h Makefile
+	mkdir -p $(@D)
+	$(CC32) $(TRACE_FLAGS) $(FLAGS) -shared -Wl,--entry,_DllMainCRTStartup@12,--out-implib,$(@D)/libg9xgpu.a \
 	  -o $@ g9xgpu.c g9xgpu.def ../../tools/j516c/identity.c $(LIBS)
 
 # The linker produces both artifacts. Recover a deleted import library on
@@ -37,7 +41,26 @@ build/DXGAME.EXE: ../../tools/win9x/lab/dxgame.c Makefile
 	mkdir -p build
 	$(CC32) $(FLAGS) -fno-builtin -fno-tree-loop-distribute-patterns -Wl,--entry,_WinMainCRTStartup@0 -o $@ $< -lddraw -ldxguid $(LIBS)
 
+.PHONY: extended
+extended: all build/G9EXT.EXE
+	$(MAKE) -C ddraw CC="$(CC32)" e2e-fullscreen
+
+build/G9EXT.EXE: ../../tools/win9x/lab/extended.c Makefile
+	mkdir -p build
+	$(CC32) $(FLAGS) -Wl,--entry,_WinMainCRTStartup@0 -o $@ $< -lkernel32
+
 build/QUALITY.EXE: ../../tools/win9x/lab/quality.c Makefile
 	mkdir -p build
 	$(CC32) $(FLAGS) -fno-builtin -fno-tree-loop-distribute-patterns -Wl,--entry,_WinMainCRTStartup@0 \
 	  -o $@ $< -lopengl32 -lddraw -ldxguid $(LIBS)
+
+.PHONY: game-lab
+GAME_CLIENTS = build/game-lab/GLQDEMO.EXE build/game-lab/Q2DEMO.EXE build/game-lab/UTENTRY.EXE
+game-lab: $(GAME_CLIENTS) build/game-lab/G9XGPU.DLL
+
+build/game-lab/Q2DEMO.EXE: PROFILE = -DG9_Q2TEST
+build/game-lab/UTENTRY.EXE: PROFILE = -DG9_UTENTRY
+$(GAME_CLIENTS): ../../tools/win9x/lab/timedemo.c Makefile
+	mkdir -p $(@D)
+	$(CC32) -std=gnu99 $(filter-out -fno-ident,$(FLAGS)) -fno-builtin -fno-tree-loop-distribute-patterns $(PROFILE) \
+	  -Wl,--entry,_WinMainCRTStartup@0 -o $@ $< -lgdi32 -luser32 -lkernel32

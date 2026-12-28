@@ -33,3 +33,15 @@ Check loader/argument bytes against Mesa, scratch size, page count, buffer
 guards, and actual working set. Verify that shutdown, power, restart and
 the workload guard still work during sustained submissions. Keep serial
 data private. Report whole guest timings separately from GPU retirement.
+
+## Reusing the retired packet and target
+
+A clear can overwrite just one plane. A rectangle upload aliases the packet's
+texture bytes. A palette dispatch replaces both packet and target. A second
+open can reuse the same addresses, even at the same resolution. A rejected
+upload must preserve the bound texture. Never trust a guest hint for these
+transitions. Invalidate on the CPU mutation, before an aliasing dispatch, and
+on new storage acquisition. Only a retired submission with successful optional
+comparison can make the next upload redundant. Exercise each transition in
+the real Windows client sequence and compare every output color and active
+depth plane on the board. Count the bytes skipped separately from GPU time.

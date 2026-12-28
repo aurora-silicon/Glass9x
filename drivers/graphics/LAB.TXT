@@ -4,7 +4,7 @@ Use only inside a disposable AuroraCsm guest with the matching extended
 G9R1 firmware. The clients write test markers to COM1. Do not copy these
 partial implementations over the system DLLs on an installed machine.
 
-Keep all five DLLs and ten EXEs together in C:\G9X. For the isolated
+Keep all five DLLs and all included EXEs together in C:\G9X. For the isolated
 system directory experiment, use tools/win9x/lab/graphics_disk.py with
 --system-lab on an offline lab image. It writes only a new test disk.
 Start these from Explorer in order, waiting for each program to exit.
@@ -26,8 +26,18 @@ Keep the serial capture private. From Glass9x, verify the entire run with
 
   python3 -B tools/win9x/lab/graphics.py --require-lightmap --j516c-agx compare serial.bin > graphics.json
 
-Use gpu-only in place of compare for firmware without the CPU reference.
-Add --rounds 2 for two runs in a single guest-restart capture. The base
+The optional Lab-Extended archive adds G9EXT.EXE and DDFSTEST.EXE.
+With this archive, run G9EXT.EXE once after QUALITY.EXE. It runs the GL
+and DX compatibility checks and starts DDFSTEST for fullscreen recovery.
+When staging from source, add --extended to graphics_disk.py. The trace
+needs the expanded firmware logging limit. Check all 2,239 draws with
+
+  python3 -B tools/win9x/lab/graphics.py --require-gl-compat --j516c-agx compare serial.bin > graphics.json
+
+For the standard suite, use gpu-only in place of compare for firmware
+without the CPU reference. Add --rounds 2 for two standard runs in a
+single guest-restart capture. Use one expanded run per comparison boot
+because of the 4096-draw comparison and 512-draw GPU-only log limits. The base
 overlay uses the CPU. The optional G15C firmware uses the M3 Max GPU.
 The desktop stays in VGA mode. These DLLs implement selected operations.
 A game that expects a complete DirectX or OpenGL runtime can fail to load.

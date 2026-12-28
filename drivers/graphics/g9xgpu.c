@@ -7,9 +7,30 @@
 #include "protocol.h"
 #include "g9xgpu.h"
 
+enum {
+    PRESENT_INVALID = 0,
+    PRESENT_RAW = 1,
+    PRESENT_DITHER4 = 2
+};
+
 static HANDLE owner;
 static unsigned width, height;
 static DWORD thread;
+static int host_known;
+
+/* Client mirrors of host G9Surface state, valid only while current(). */
+static unsigned read_cursor = ~0u;
+static unsigned *present_buf;
+static unsigned present_cap;
+static unsigned present_state;
+static unsigned *tex_cache;
+static unsigned tex_cache_cap;
+static unsigned tex_w, tex_h;
+static int tex_bound;
+static int color_uniform;
+static unsigned clear_color;
+static int depth_uniform;
+static unsigned clear_depth;
 
 static unsigned get(WORD port) {
     unsigned word;
@@ -21,9 +42,20 @@ static void put(WORD port, unsigned val) {
     __asm__ __volatile__("outl %%eax,%%dx" : : "a"(val), "d"(port) : "memory");
 }
 
+static void invalidate_caches(void) {
+    read_cursor = ~0u;
+    tex_w = tex_h = 0;
+    color_uniform = 0;
+    depth_uniform = 0;
+    present_state = PRESENT_INVALID;
+}
+
 static int submit(unsigned op) {
+    read_cursor = ~0u;
     put(G9_BASE, op);
-    return get(G9_STATUS) == 1;
+    if (get(G9_STATUS) == 1) return 1;
+    invalidate_caches();
+    return 0;
 }
 
 static int current(void) {
@@ -36,8 +68,15 @@ static int recognized(void) {
                                       &id) == J516C_OK) && get(G9_BASE) == G9_MAGIC;
 }
 
+static int host_ready(void) {
+    if (host_known) return get(G9_BASE) == G9_MAGIC;
+    host_known = recognized();
+    return host_known;
+}
+
 const char *g9_renderer(void) {
-    if (recognized()) {
+    /* Cache only the immutable boot signature, never the live adapter state. */
+    if (host_ready()) {
         switch (get(G9_ADAPTER)) {
         case G9_T6031: return "Apple M3 Max";
         case G9_COMPARATOR: return "Glass9x reference";
@@ -48,8 +87,7 @@ const char *g9_renderer(void) {
 
 unsigned g9_timing(void) {
     /* Cache only the immutable boot signature, never the live display mode. */
-    static int known;
-    if (!known && !(known = recognized())) return 0;
+    if (!host_known && !(host_known = recognized())) return 0;
     unsigned t = get(G9_TIMING);
     return ((t>>24)==60 || (t>>24)==120) && (t&0xffffffu)<=65536u ? t : 0;
 }
@@ -79,6 +117,12 @@ int g9_begin(unsigned w, unsigned h) {
     thread = GetCurrentThreadId();
     width = w;
     height = h;
+    host_known = 1;
+    invalidate_caches();
+    tex_bound = 0;
+    /* G9_OPEN zeroes pixels (alpha 0, not opaque clear) and fills depth with 65535. */
+    depth_uniform = 1;
+    clear_depth = 65535u;
     return 1;
 }
 
@@ -87,6 +131,18 @@ void g9_end(void) {
         put(G9_BASE, G9_CLOSE);
         ReleaseMutex(owner);
         CloseHandle(owner);
+        if (present_buf) {
+            GlobalFree(present_buf);
+            present_buf = NULL;
+            present_cap = 0;
+        }
+        if (tex_cache) {
+            GlobalFree(tex_cache);
+            tex_cache = NULL;
+            tex_cache_cap = 0;
+        }
+        invalidate_caches();
+        tex_bound = 0;
         owner = NULL;
         width = height = thread = 0;
     }
@@ -94,8 +150,15 @@ void g9_end(void) {
 
 int g9_clear(unsigned argb) {
     if (!current()) return 0;
+    unsigned opaque = argb | 0xff000000u;
+    if (color_uniform && clear_color == opaque) return 1;
+    color_uniform = 0;
+    present_state = PRESENT_INVALID;
     put(G9_DATA, argb);
-    return submit(G9_CLEAR);
+    if (!submit(G9_CLEAR)) return 0;
+    color_uniform = 1;
+    clear_color = opaque;
+    return 1;
 }
 
 static unsigned fixed(float f) {
@@ -109,6 +172,8 @@ int g9_triangle(const G9Vertex *v) {
         if (!(v[i].x >= -8191 && v[i].x <= 8191 && v[i].y >= -8191 && v[i].y <= 8191 &&
               v[i].z >= 0 && v[i].z <= 1)) return 0;
     }
+    color_uniform = 0;
+    present_state = PRESENT_INVALID;
     for (unsigned i = 0; i < 3; i++) {
         put(G9_DATA, fixed(v[i].x));
         put(G9_DATA, fixed(v[i].y));
@@ -117,12 +182,18 @@ int g9_triangle(const G9Vertex *v) {
     return submit(G9_DRAW);
 }
 
-static unsigned depth(float z) { return (unsigned)(z*65535.0f + 0.5f); }
+static unsigned depth(float z) { return (unsigned)(int)(z*65535.0f + 0.5f); }
 
 int g9_depth_clear(float z) {
     if (!current() || !(z >= 0 && z <= 1)) return 0;
-    put(G9_DATA, depth(z));
-    return submit(G9_Z_CLEAR);
+    unsigned zd = depth(z);
+    if (depth_uniform && clear_depth == zd) return 1;
+    depth_uniform = 0;
+    put(G9_DATA, zd);
+    if (!submit(G9_Z_CLEAR)) return 0;
+    depth_uniform = 1;
+    clear_depth = zd;
+    return 1;
 }
 
 int g9_triangle_ex(const G9VertexEx *v, unsigned flags) {
@@ -133,23 +204,29 @@ int g9_triangle_fx(const G9VertexEx *v, unsigned flags, const unsigned *fx) {
     if (!!(flags & G9_EFFECTS) != !!fx) return 0;
     if (fx) for (unsigned i=0; i<3; ++i)
         if (!G9_VALID_FX(flags,fx[i])) return 0;
-    if (!v || !current() || !G9_VALID_DRAW_FLAGS(flags)) return 0;
+    if (!v || !current() || !G9_VALID_DRAW_FLAGS(flags) ||
+        ((flags & G9_TEX) ? !tex_bound : (flags & 224u) != 0)) return 0;
     for (unsigned i = 0; i < 3; i++) {
         if (!(v[i].x >= -8191 && v[i].x <= 8191 && v[i].y >= -8191 && v[i].y <= 8191 &&
               v[i].z >= 0 && v[i].z <= 1)) return 0;
         if ((flags & G9_TEX) && !(v[i].u >= -32 && v[i].u <= 32 &&
                                    v[i].v >= -32 && v[i].v <= 32)) return 0;
     }
+    color_uniform = 0;
+    present_state = PRESENT_INVALID;
+    if (flags & G9_ZWRITE) depth_uniform = 0;
     for (unsigned i = 0; i < 3; i++) {
         put(G9_DATA, fixed(v[i].x));
         put(G9_DATA, fixed(v[i].y));
         put(G9_DATA, v[i].argb);
     }
     put(G9_DATA, flags);
+    unsigned use_z = flags & (G9_ZTEST | G9_ZWRITE);
+    unsigned use_tex = flags & G9_TEX;
     for (unsigned i = 0; i < 3; i++) {
-        put(G9_DATA, depth(v[i].z));
-        put(G9_DATA, (flags & G9_TEX) ? (unsigned)((v[i].u+32)*1024+0.5f) : 0);
-        put(G9_DATA, (flags & G9_TEX) ? (unsigned)((v[i].v+32)*1024+0.5f) : 0);
+        put(G9_DATA, use_z ? depth(v[i].z) : 0u);
+        put(G9_DATA, use_tex ? (unsigned)(int)((v[i].u+32.0f)*1024.0f+0.5f) : 0u);
+        put(G9_DATA, use_tex ? (unsigned)(int)((v[i].v+32.0f)*1024.0f+0.5f) : 0u);
     }
     if (fx) for (unsigned i=0; i<3; ++i) put(G9_DATA,fx[i]);
     return submit(fx ? G9_DRAW_FX : G9_DRAW_EX);
@@ -161,19 +238,68 @@ static int upload(unsigned w, unsigned h, const unsigned *src, unsigned pitch) {
     put(G9_DATA,w);
     put(G9_DATA,h);
     if (!submit(G9_UPLOAD)) return 0;
-    for (unsigned j=0; j<h; ++j)
-        for (unsigned i=0; i<w; ++i) put(G9_DATA, src[j*pitch+i]);
+    if (pitch == w) {
+        unsigned n = w * h;
+        for (unsigned i = 0; i < n; ++i) put(G9_DATA, src[i]);
+    } else {
+        for (unsigned j = 0; j < h; ++j) {
+            const unsigned *row = src + j * pitch;
+            for (unsigned i = 0; i < w; ++i) put(G9_DATA, row[i]);
+        }
+    }
     return 1;
 }
 
-int g9_texture(unsigned w,unsigned h,const unsigned *argb) {
-    return current() && upload(w,h,argb,w) && submit(G9_BIND);
+int g9_texture(unsigned w, unsigned h, const unsigned *argb) {
+    if (!current() || !argb || !G9_FITS_IMAGE(w, h)) return 0;
+    unsigned count = w * h;
+    if (tex_w == w && tex_h == h && tex_cache) {
+        unsigned i = 0;
+        while (i < count && tex_cache[i] == argb[i]) ++i;
+        if (i == count) return 1;
+    }
+    if (tex_cache_cap < count) {
+        unsigned *buf = (unsigned *)GlobalAlloc(GMEM_FIXED, count * sizeof(unsigned));
+        if (buf) {
+            if (tex_cache) GlobalFree(tex_cache);
+            tex_cache = buf;
+            tex_cache_cap = count;
+            tex_w = tex_h = 0;
+        }
+    }
+    put(G9_DATA, w);
+    put(G9_DATA, h);
+    if (!submit(G9_UPLOAD)) return 0;
+    /* Invalidate before overwriting or uncached streaming so no stale entry survives. */
+    tex_w = tex_h = 0;
+    unsigned *dst = (tex_cache && tex_cache_cap >= count) ? tex_cache : NULL;
+    if (dst) {
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned px = argb[i];
+            dst[i] = px;
+            put(G9_DATA, px);
+        }
+    } else {
+        for (unsigned i = 0; i < count; ++i) put(G9_DATA, argb[i]);
+    }
+    if (!submit(G9_BIND)) return 0;
+    tex_bound = 1;
+    if (dst) {
+        tex_w = w;
+        tex_h = h;
+    }
+    return 1;
 }
 
 int g9_blit(unsigned x,unsigned y,unsigned w,unsigned h,unsigned argb,
             const unsigned *src,unsigned pitch) {
     if (!current() || !w || !h || w>width || h>height || x>width-w || y>height-h) return 0;
-    if (src && !upload(w,h,src,pitch)) return 0;
+    if (src) {
+        if (w > G9_TILE || h > G9_TILE) return 0;
+        if (!upload(w,h,src,pitch)) return 0;
+    }
+    color_uniform = 0;
+    present_state = PRESENT_INVALID;
     put(G9_DATA,x);
     put(G9_DATA,y);
     put(G9_DATA,w);
@@ -183,67 +309,149 @@ int g9_blit(unsigned x,unsigned y,unsigned w,unsigned h,unsigned argb,
     return submit(G9_RECT);
 }
 
-static int seek(unsigned x, unsigned y) {
-    if (!current() || x >= width || y >= height) return 0;
+static int seek_pos(unsigned x, unsigned y, unsigned pos) {
+    if (read_cursor == pos) return 1;
     put(G9_DATA, x);
     put(G9_DATA, y);
-    return submit(G9_READ);
+    if (!submit(G9_READ)) return 0;
+    read_cursor = pos;
+    return 1;
 }
 
 int g9_read(unsigned x, unsigned y, unsigned *argb) {
-    if (!argb || !seek(x,y)) return 0;
-    *argb = get(G9_DATA);
+    if (!argb || !current() || x >= width || y >= height) return 0;
+    if (color_uniform) {
+        *argb = clear_color;
+        return 1;
+    }
+    unsigned pos = y * width + x;
+    if (present_state == PRESENT_RAW && present_buf) {
+        *argb = present_buf[pos];
+        return 1;
+    }
+    if (!seek_pos(x, y, pos)) return 0;
+    unsigned value = get(G9_DATA);
+    read_cursor = pos + 1u;
+    *argb = value;
     return 1;
 }
+
+static unsigned dither4_dark(unsigned c, unsigned row, unsigned col) {
+    static const unsigned char threshold[4][4] = {
+        {  4, 68, 20, 84 }, { 100, 36, 116, 52 },
+        { 28, 92, 12, 76 }, { 124, 60, 108, 44 }
+    };
+    unsigned t = threshold[row & 3u][col & 3u];
+    return (((c >> 16) & 255u) >= t ? 0x800000u : 0u) |
+           (((c >>  8) & 255u) >= t ? 0x008000u : 0u) |
+           (( c        & 255u) >= t ? 0x000080u : 0u);
+}
+
+#ifdef G9_TRACE_SWAPS
+/* Opt-in single-client lab trace. Never log handles, addresses or pixels. */
+static void trace_swap(void)
+{
+    static DWORD count;
+    static const char hex[] = "0123456789ABCDEF";
+    char line[] = "[G9SWAP] 00000000 00000000\r\n";
+    if (count >= 4096) return;
+    ++count;
+    if (count > 16 && (count & 15)) return;
+    DWORD tick = GetTickCount();
+    for (unsigned i = 0; i < 8; ++i) {
+        line[16-i] = hex[(count >> (4*i)) & 15];
+        line[25-i] = hex[(tick >> (4*i)) & 15];
+    }
+    for (unsigned i = 0; i < sizeof(line)-1; ++i)
+        __asm__ volatile("outb %%al, %%dx" :: "a"(line[i]), "d"((WORD)0x3f8));
+}
+#endif
 
 int g9_present(void *hdc, int x, int y) {
     if (!current()) return 0;
     if (!hdc) return x == 0 && y == 0 && submit(G9_SHOW);
-    if (!seek(0,0)) return 0;
-    unsigned count = width*height;
-    unsigned *pixels = (unsigned *)GlobalAlloc(GMEM_FIXED, count*sizeof(unsigned));
-    if (!pixels) return 0;
-    /* Separate the I/O read from each store so a page fault cannot consume
-     * a FIFO word twice. Use a top-down DIB for the ordinary windowed path. */
-    for (unsigned i = 0; i < count; i++) {
-        unsigned value = get(G9_DATA);
-        pixels[i] = value;
+    unsigned w = width, h = height, count = w * h;
+    if (present_cap < count) {
+        unsigned *buf = (unsigned *)GlobalAlloc(GMEM_FIXED, count*sizeof(unsigned));
+        if (!buf) return 0;
+        if (present_buf) GlobalFree(present_buf);
+        present_buf = buf;
+        present_cap = count;
+        present_state = PRESENT_INVALID;
     }
+    unsigned *buf = present_buf;
     /* A VGA desktop truncates dark RGB values to black. Apply a fixed
      * spatial threshold only to the temporary DIB sent to that desktop.
      * G9_READ and the original color buffer remain full precision. */
     /* A memory DC can advertise desktop caps even with a 32-bit DIB
      * selected. Only quantize on the way to an actual screen DC. */
-    if (GetObjectType((HDC)hdc) == OBJ_DC &&
-        GetDeviceCaps((HDC)hdc, TECHNOLOGY) == DT_RASDISPLAY &&
-        GetDeviceCaps((HDC)hdc, BITSPIXEL) * GetDeviceCaps((HDC)hdc, PLANES) == 4) {
-        static const unsigned char threshold[4][4] = {
-            {  4, 68, 20, 84 }, { 100, 36, 116, 52 },
-            { 28, 92, 12, 76 }, { 124, 60, 108, 44 }
-        };
-        for (unsigned row = 0; row < height; ++row) {
-            unsigned *p = pixels + row * width;
-            for (unsigned col = 0; col < width; ++col) {
-                unsigned c = p[col];
-                if (c & 0x00808080u) continue;
-                unsigned t = threshold[row & 3][col & 3];
-                p[col] = (((c >> 16) & 255u) >= t ? 0x800000u : 0u) |
-                         (((c >>  8) & 255u) >= t ? 0x008000u : 0u) |
-                         (( c        & 255u) >= t ? 0x000080u : 0u);
+    int need_dither = GetObjectType((HDC)hdc) == OBJ_DC &&
+                      GetDeviceCaps((HDC)hdc, TECHNOLOGY) == DT_RASDISPLAY &&
+                      GetDeviceCaps((HDC)hdc, BITSPIXEL) * GetDeviceCaps((HDC)hdc, PLANES) == 4;
+    unsigned want_state = need_dither ? PRESENT_DITHER4 : PRESENT_RAW;
+    if (present_state != want_state) {
+        if (color_uniform) {
+            if (!need_dither || (clear_color & 0x00808080u)) {
+                for (unsigned i = 0; i < count; ++i) buf[i] = clear_color;
+            } else {
+                unsigned pat[4][4];
+                for (unsigned r = 0; r < 4u; ++r)
+                    for (unsigned c = 0; c < 4u; ++c)
+                        pat[r][c] = dither4_dark(clear_color, r, c);
+                for (unsigned row = 0; row < h; ++row) {
+                    unsigned *p = buf + row * w;
+                    const unsigned *pr = pat[row & 3u];
+                    for (unsigned col = 0; col < w; ++col)
+                        p[col] = pr[col & 3u];
+                }
             }
+            present_state = want_state;
+        } else if (need_dither && present_state == PRESENT_RAW) {
+            for (unsigned row = 0; row < h; ++row) {
+                unsigned *p = buf + row * w;
+                for (unsigned col = 0; col < w; ++col) {
+                    unsigned c = p[col];
+                    if (!(c & 0x00808080u)) p[col] = dither4_dark(c, row, col);
+                }
+            }
+            present_state = PRESENT_DITHER4;
+        } else {
+            if (!seek_pos(0, 0, 0)) return 0;
+            present_state = PRESENT_INVALID;
+            /* Separate the I/O read from each store so a page fault cannot consume
+             * a FIFO word twice. Use a top-down DIB for the ordinary windowed path. */
+            if (!need_dither) {
+                for (unsigned i = 0; i < count; ++i) {
+                    unsigned value = get(G9_DATA);
+                    buf[i] = value;
+                }
+            } else {
+                for (unsigned row = 0; row < h; ++row) {
+                    unsigned *p = buf + row * w;
+                    for (unsigned col = 0; col < w; ++col) {
+                        unsigned value = get(G9_DATA);
+                        if (!(value & 0x00808080u)) value = dither4_dark(value, row, col);
+                        p[col] = value;
+                    }
+                }
+            }
+            read_cursor = count;
+            present_state = want_state;
         }
     }
     BITMAPINFO info = {0};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -(LONG)height;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -(LONG)h;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
-    int lines = SetDIBitsToDevice((HDC)hdc, x, y, width, height, 0, 0, 0, height,
-                                  pixels, &info, DIB_RGB_COLORS);
-    GlobalFree(pixels);
-    return lines == (int)height;
+    int lines = SetDIBitsToDevice((HDC)hdc, x, y, w, h, 0, 0, 0, h,
+                                  buf, &info, DIB_RGB_COLORS);
+#ifdef G9_TRACE_SWAPS
+    if (lines == (int)h) trace_swap();
+#endif
+    return lines == (int)h;
 }
 
 BOOL WINAPI DllMainCRTStartup(HINSTANCE module, DWORD reason, LPVOID reserved) {

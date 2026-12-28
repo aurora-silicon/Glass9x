@@ -28,21 +28,21 @@ One shared x86 stack serves all three Windows editions on `unified-windows`. Mu'
 | :--- | :--- | :--- |
 | [`aurora-silicon/Glass9x`](https://github.com/aurora-silicon/Glass9x/tree/unified-windows) *(this repo)* | **`unified-windows`** | Shared Windows 95 OSR2, 98 FE/SE, and Me guest drivers, diagnostics, desktop helpers, G9R1 graphics converters, native panel minidriver, and ARM64 firmware overlays |
 | [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader, hardware handoff, volatile boot/proxy transport, and EL2 SMC power service (`CSM_SMC=1`, `hv_csm_smc.c`) |
-| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** *(J516c patches target `a5c9dcd1`)* | Project Mu UEFI firmware and [AuroraCsm](https://github.com/aurora-silicon/mu/tree/a5c9dcd1a57a61df680bd96b765e914d1770a2ba/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) legacy BIOS / x86 PC platform |
+| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** *(J516c desktop uses `b74d4ae8`)* | Project Mu UEFI firmware and [AuroraCsm](https://github.com/aurora-silicon/mu/tree/b74d4ae8663e7285572f005f0f6b9e4f8d8c3594/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) legacy BIOS / x86 PC platform |
 | [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) | **`unified-windows`** | Windows 11 ARM64 drivers (`AppleAgxWddm`, `AppleBcmWifi`, DCP/RTKit/DART portable cores compiled verbatim — never vendored — by Glass9x ARM64 overlays) |
 | [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Offline shader compiler (`mesa_clc`, G15C CODE/USC/loader templates) used to build the optional J516c G9R1 AGX compute shader |
 | [`aurora-silicon/GlassXP`](https://github.com/aurora-silicon/GlassXP) | — | Sibling project for Windows 2000, XP (x86/x64), and Server 2003 (NT 5 family) |
 | [`aurora-silicon/Glass7`](https://github.com/aurora-silicon/Glass7) | — | Sibling project for Windows Vista SP2 and Windows 7 SP1 (NT 6.0/6.1) |
 
 > [!NOTE]
-> The J516c physical boot experiments rely on external volatile boot hooks (RAM-disk transport, VM86/BIOS/VGA bring-up changes, and private wireless firmware assets) in addition to the public Mu patches here. Stock Mu `a5c9dcd1` alone does not reproduce the complete volatile boot environment.
+> The [J516c desktop build](patches/win9x/README.md) exports a pinned public Mu tree, applies the volatile disk, BIOS, VGA, input and power changes here, then composes the edition-specific overlay. Wireless and touch firmware, Windows media and test profiles stay private. Use a disposable RAM disk and keep storage disabled. See [offline checkpoint recovery](tools/win9x/checkpoint.md) before rebooting.
 
 ---
 
 ## Highlights
 
 - **One guest package** for Windows 95 OSR2, 98 SE and Me. The [J516c desktop tests](docs/j516c-desktop.md) cover boot, IDE, input, power, Wi-Fi and 3D rendering.
-- **Apple GPU rendering** through experimental OpenGL, DirectDraw and Direct3D 7 converters. The M3 Max matched the reference renderer in all 239 selected draws on each edition. [Game and API coverage](tools/win9x/lab/game-paths.md) remains partial.
+- **Apple GPU rendering** through experimental OpenGL, DirectDraw and Direct3D 7 converters. The M3 Max matched the reference renderer in [2,239 selected draws per edition](docs/j516c-desktop.md#extended-desktop-and-graphics-verification). [Game and API coverage](tools/win9x/lab/game-paths.md) remains partial.
 - **Native panel mode** with a 3456 × 2234 framebuffer, 192 DPI, brightness keys and [measured DCP timing](drivers/display/panel/). A 120 Hz scanout test does not measure game frame rates.
 - **Multi-device inventory** across 68 targets. [Inspect a board](docs/devices.md) and package the same two read-only probes for every edition.
 
@@ -125,7 +125,7 @@ The guest tools share the same virtual PC hardware and bounded guest contracts �
 | **Display & VGA Audit** | [`drivers/display/`](drivers/display/README.md) | `G9XDISP.EXE`, `validate_inf.py`, `g9xdisp.inf` *(95-only)* |
 | **Mode `12h` Palette Repair** | [`drivers/palette/`](drivers/palette/README.md) | `G9XPAL.DRV` |
 | **Native Panel Lab (Opt-in)** | [`drivers/display/panel/`](drivers/display/panel/README.md) | `G9PANEL.DRV`, `G9DPI.EXE`, `G9SIZE.EXE`, `HDTEST.EXE` |
-| **3D / 2D Graphics Converters** | [`drivers/graphics/`](drivers/graphics/README.md) | `G9XGPU.DLL`, `G9XGL.DLL`, `G9XD3D.DLL`, `OPENGL32.DLL`, `DDRAW.DLL` + 10 clients |
+| **3D / 2D Graphics Converters** | [`drivers/graphics/`](drivers/graphics/README.md) | `G9XGPU.DLL`, `G9XGL.DLL`, `G9XD3D.DLL`, `OPENGL32.DLL`, `DDRAW.DLL` + 10 clients and two optional compatibility tools |
 | **Keyboard & Pointer Input** | [`drivers/input/`](drivers/input/README.md) | `G9XINPT.EXE`, `auroracsm-mtp-keys.patch` |
 | **Trackpad Scroll & Settings** | [`drivers/trackpad/`](drivers/trackpad/README.md) | `G9XSCRL.EXE`, `run_e2e.py` |
 | **Storage (IDE & Persistence)** | [`drivers/storage/`](drivers/storage/README.md) · [`patches/win9x/`](patches/win9x/) | `G9XIDE.COM`, `G9XSTOR.EXE`, `auroracsm-ide-chs-identify.patch`, `ide-bios.patch`, `me-ebda.patch` |
@@ -169,6 +169,12 @@ make win9x-package
 
 # G9R1 graphics converter lab archive (build/Glass9x-G9R1-Lab.zip — 5 DLLs + 10 test clients)
 make win9x-graphics-package
+
+# Also include G9EXT.EXE and DDFSTEST.EXE in Glass9x-G9R1-Lab-Extended.zip
+make win9x-graphics-extended-package
+
+# Optional game launchers and a diagnostic DLL under drivers/graphics/build/game-lab/
+make win9x-game-lab
 
 # Optional J516c native 3456x2234 Win16 display driver and DPI helpers
 make win9x-panel

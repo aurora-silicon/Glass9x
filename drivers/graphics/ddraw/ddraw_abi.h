@@ -27,13 +27,18 @@
 #define COBJMACROS
 #endif
 
+#ifdef G9DD_HOST_E2E
+#include "host_win32_shim.h"
+#else
 #include <windows.h>
 #include <ddraw.h>
 #include <d3d.h>
+#endif
 
 /* DirectX 1 DDCAPS size (ends right before DDCAPS_DX3::dwSVBCaps). */
 #define G9DD_DDCAPS_DX1_SIZE 172u
 
+#if defined(__i386__)
 /* Compile-time ABI layout checks against authentic <ddraw.h> / <d3d.h>. */
 typedef char g9dd_chk_ddsd1_size[(sizeof(DDSURFACEDESC) == 108u) ? 1 : -1];
 typedef char g9dd_chk_ddsd2_size[(sizeof(DDSURFACEDESC2) == 124u) ? 1 : -1];
@@ -65,6 +70,7 @@ typedef char g9dd_chk_sf7vtbl_slots[(sizeof(IDirectDrawSurface7Vtbl) == 49u * si
 typedef char g9dd_chk_clvtbl_slots[(sizeof(IDirectDrawClipperVtbl) == 9u * sizeof(void *)) ? 1 : -1];
 typedef char g9dd_chk_d3d7vtbl_slots[(sizeof(IDirect3D7Vtbl) == 8u * sizeof(void *)) ? 1 : -1];
 typedef char g9dd_chk_d3ddev7_slots[(sizeof(IDirect3DDevice7Vtbl) == 49u * sizeof(void *)) ? 1 : -1];
+#endif
 
 /*
  * Standard COM / DirectDraw / Direct3D 7 GUID initializers so freestanding

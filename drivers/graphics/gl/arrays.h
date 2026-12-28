@@ -350,6 +350,7 @@ static void g9gl_arr_transfer_element(G9GlContext *ctx, unsigned elem_idx) {
         ctx->cur_color[3] = (st->color.size >= 4)
                                 ? g9gl_arr_read_norm(st->color.type, p + comp_sz * 3u)
                                 : 1.0f;
+        light_color_material_sync(ctx->cur_color);
     }
 
     if (st->index.enabled) {
@@ -805,6 +806,66 @@ void APIENTRY glInterleavedArrays(GLenum format, GLsizei stride,
     ctx->arrays.vertex.ptr = (const void *)(base + pv);
 }
 
+/* Dereference element idx into display list recording commands (OpenGL 1.1 5.4). */
+static void g9gl_arr_compile_element(G9GlContext *ctx, unsigned elem_idx) {
+    const G9GlClientArrayState *st = &ctx->arrays;
+    size_t idx = (size_t)elem_idx;
+
+    if (st->edge_flag.enabled) {
+        size_t stride = g9gl_arr_effective_stride(&st->edge_flag);
+        const unsigned char *p = (const unsigned char *)st->edge_flag.ptr + idx * stride;
+        dlist_rec_u1(G9DL_EDGE_FLAG, (g9gl_arr_read_u8(p) != 0u) ? 1u : 0u);
+    }
+    if (st->texcoord.enabled) {
+        size_t stride = g9gl_arr_effective_stride(&st->texcoord);
+        size_t comp_sz = g9gl_arr_type_size(st->texcoord.type);
+        const unsigned char *p = (const unsigned char *)st->texcoord.ptr + idx * stride;
+        GLint sz = st->texcoord.size;
+        float s = g9gl_arr_read_unnorm(st->texcoord.type, p);
+        float t = (sz >= 2) ? g9gl_arr_read_unnorm(st->texcoord.type, p + comp_sz) : 0.0f;
+        float r = (sz >= 3) ? g9gl_arr_read_unnorm(st->texcoord.type, p + comp_sz * 2u) : 0.0f;
+        float q = (sz >= 4) ? g9gl_arr_read_unnorm(st->texcoord.type, p + comp_sz * 3u) : 1.0f;
+        dlist_rec_f4(G9DL_TEXCOORD4F, s, t, r, q);
+    }
+    if (st->color.enabled) {
+        size_t stride = g9gl_arr_effective_stride(&st->color);
+        size_t comp_sz = g9gl_arr_type_size(st->color.type);
+        const unsigned char *p = (const unsigned char *)st->color.ptr + idx * stride;
+        float cr = g9gl_arr_read_norm(st->color.type, p);
+        float cg = g9gl_arr_read_norm(st->color.type, p + comp_sz);
+        float cb = g9gl_arr_read_norm(st->color.type, p + comp_sz * 2u);
+        float ca = (st->color.size >= 4)
+                       ? g9gl_arr_read_norm(st->color.type, p + comp_sz * 3u)
+                       : 1.0f;
+        dlist_rec_f4(G9DL_COLOR4F, cr, cg, cb, ca);
+    }
+    if (st->index.enabled) {
+        size_t stride = g9gl_arr_effective_stride(&st->index);
+        const unsigned char *p = (const unsigned char *)st->index.ptr + idx * stride;
+        dlist_rec_f1(G9DL_INDEXF, g9gl_arr_read_unnorm(st->index.type, p));
+    }
+    if (st->normal.enabled) {
+        size_t stride = g9gl_arr_effective_stride(&st->normal);
+        size_t comp_sz = g9gl_arr_type_size(st->normal.type);
+        const unsigned char *p = (const unsigned char *)st->normal.ptr + idx * stride;
+        float nx = g9gl_arr_read_norm(st->normal.type, p);
+        float ny = g9gl_arr_read_norm(st->normal.type, p + comp_sz);
+        float nz = g9gl_arr_read_norm(st->normal.type, p + comp_sz * 2u);
+        dlist_rec_f3(G9DL_NORMAL3F, nx, ny, nz);
+    }
+    if (st->vertex.enabled) {
+        size_t stride = g9gl_arr_effective_stride(&st->vertex);
+        size_t comp_sz = g9gl_arr_type_size(st->vertex.type);
+        const unsigned char *p = (const unsigned char *)st->vertex.ptr + idx * stride;
+        GLint sz = st->vertex.size;
+        float vx = g9gl_arr_read_unnorm(st->vertex.type, p);
+        float vy = g9gl_arr_read_unnorm(st->vertex.type, p + comp_sz);
+        float vz = (sz >= 3) ? g9gl_arr_read_unnorm(st->vertex.type, p + comp_sz * 2u) : 0.0f;
+        float vw = (sz >= 4) ? g9gl_arr_read_unnorm(st->vertex.type, p + comp_sz * 3u) : 1.0f;
+        dlist_rec_f4(G9DL_VERTEX4F, vx, vy, vz, vw);
+    }
+}
+
 void APIENTRY glArrayElement(GLint i) {
     G9GlContext *ctx = active_ctx();
     if (!ctx)
@@ -816,6 +877,11 @@ void APIENTRY glArrayElement(GLint i) {
     if (!g9gl_arr_enabled_ptrs_valid(&ctx->arrays)) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
+    }
+    if (dlist_compiling()) {
+        g9gl_arr_compile_element(ctx, (unsigned)i);
+        if (!dlist_exec_also())
+            return;
     }
     g9gl_arr_transfer_element(ctx, (unsigned)i);
 }
@@ -848,16 +914,31 @@ void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         return;
     }
 
+    base_idx = (unsigned)first;
+    n = (unsigned)count;
+
+    if (dlist_compiling()) {
+        dlist_rec_u1(G9DL_BEGIN, mode);
+        for (k = 0u; k < n; k++)
+            g9gl_arr_compile_element(ctx, base_idx + k);
+        dlist_rec_op0(G9DL_END);
+        if (!dlist_exec_also())
+            return;
+    }
+
+    game_line_stipple_reset();
+    sf_reset_line_flag();
     update_mvp(ctx);
     ctx->in_begin = 1;
     ctx->prim_mode = mode;
     ctx->prim_count = 0u;
     ctx->strip_parity = 0u;
 
-    base_idx = (unsigned)first;
-    n = (unsigned)count;
     for (k = 0u; k < n; k++)
         g9gl_arr_transfer_element(ctx, base_idx + k);
+
+    if (ctx->prim_mode == GL_LINE_LOOP && ctx->prim_count == 2u)
+        submit_line(ctx, &ctx->v_buf[0], &ctx->v_first);
 
     ctx->in_begin = 0;
     ctx->prim_count = 0u;
@@ -904,14 +985,34 @@ void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type,
         return;
     }
 
+    idx_bytes = (const unsigned char *)indices;
+    n = (unsigned)count;
+
+    if (dlist_compiling()) {
+        dlist_rec_u1(G9DL_BEGIN, mode);
+        if (type == GL_UNSIGNED_BYTE) {
+            for (k = 0u; k < n; k++)
+                g9gl_arr_compile_element(ctx, (unsigned)g9gl_arr_read_u8(idx_bytes + (size_t)k));
+        } else if (type == GL_UNSIGNED_SHORT) {
+            for (k = 0u; k < n; k++)
+                g9gl_arr_compile_element(ctx, (unsigned)g9gl_arr_read_u16(idx_bytes + (size_t)k * 2u));
+        } else {
+            for (k = 0u; k < n; k++)
+                g9gl_arr_compile_element(ctx, (unsigned)g9gl_arr_read_u32(idx_bytes + (size_t)k * 4u));
+        }
+        dlist_rec_op0(G9DL_END);
+        if (!dlist_exec_also())
+            return;
+    }
+
+    game_line_stipple_reset();
+    sf_reset_line_flag();
     update_mvp(ctx);
     ctx->in_begin = 1;
     ctx->prim_mode = mode;
     ctx->prim_count = 0u;
     ctx->strip_parity = 0u;
 
-    idx_bytes = (const unsigned char *)indices;
-    n = (unsigned)count;
     if (type == GL_UNSIGNED_BYTE) {
         for (k = 0u; k < n; k++)
             g9gl_arr_transfer_element(ctx, (unsigned)g9gl_arr_read_u8(idx_bytes + (size_t)k));
@@ -922,6 +1023,9 @@ void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type,
         for (k = 0u; k < n; k++)
             g9gl_arr_transfer_element(ctx, (unsigned)g9gl_arr_read_u32(idx_bytes + (size_t)k * 4u));
     }
+
+    if (ctx->prim_mode == GL_LINE_LOOP && ctx->prim_count == 2u)
+        submit_line(ctx, &ctx->v_buf[0], &ctx->v_first);
 
     ctx->in_begin = 0;
     ctx->prim_count = 0u;
@@ -963,8 +1067,10 @@ void APIENTRY glGetPointerv(GLenum pname, GLvoid **params) {
         p = ctx->arrays.edge_flag.ptr;
         break;
     case GL_FEEDBACK_BUFFER_POINTER:
+        p = sf_get_feedback_ptr();
+        break;
     case GL_SELECTION_BUFFER_POINTER:
-        p = NULL;
+        p = sf_get_select_ptr();
         break;
     default:
         set_error(ctx, GL_INVALID_ENUM);

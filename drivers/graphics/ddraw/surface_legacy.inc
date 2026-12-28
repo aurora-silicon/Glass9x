@@ -4,11 +4,13 @@
 #define LS_DESC DDSURFACEDESC2
 #define LS_CAPS DDSCAPS2
 #define LS_CALLBACK LPDDENUMSURFACESCALLBACK2
+#define LS_CB_MEMBER v4
 #define LS_UNLOCK LPRECT
 #else
 #define LS_DESC DDSURFACEDESC
 #define LS_CAPS DDSCAPS
 #define LS_CALLBACK LPDDENUMSURFACESCALLBACK
+#define LS_CB_MEMBER v1
 #define LS_UNLOCK LPVOID
 #endif
 
@@ -84,9 +86,26 @@ static HRESULT STDMETHODCALLTYPE LS_FN(DeleteAttachedSurface)(LS_IFACE *This, DW
 
 static HRESULT STDMETHODCALLTYPE LS_FN(EnumAttachedSurfaces)(LS_IFACE *This, LPVOID lpContext, LS_CALLBACK lpEnumSurfacesCallback) {
     G9DDSurface7 *self = LS_FN(owner)(This);
+    G9DDSurface7 *attached[2];
+    DWORD count, i;
     if (!self) return DDERR_INVALIDOBJECT;
-    (void)lpContext; (void)lpEnumSurfacesCallback;
-    return DDERR_UNSUPPORTED;
+    if (!lpEnumSurfacesCallback) return DDERR_INVALIDPARAMS;
+    count = collect_attached_surfaces(self, attached, 2u);
+    for (i = 0u; i < count; ++i) {
+        DDSURFACEDESC2 full;
+        LS_DESC desc;
+        fill_surface_desc(attached[i], &full);
+        copy_bytes(&desc, &full, (DWORD)sizeof(LS_DESC));
+        desc.dwSize = (DWORD)sizeof(LS_DESC);
+        if (lpEnumSurfacesCallback(&attached[i]->LS_CB_MEMBER, &desc, lpContext) == DDENUMRET_CANCEL) {
+            DWORD j;
+            for (j = i + 1u; j < count; ++j) {
+                IDirectDrawSurface7_Release(&attached[j]->iface);
+            }
+            break;
+        }
+    }
+    return DD_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE LS_FN(EnumOverlayZOrders)(LS_IFACE *This, DWORD dwFlags, LPVOID lpContext, LS_CALLBACK lpfnCallback) {
@@ -412,4 +431,5 @@ static const LS_VT LS_FN(vt) = {
 #undef LS_DESC
 #undef LS_CAPS
 #undef LS_CALLBACK
+#undef LS_CB_MEMBER
 #undef LS_UNLOCK

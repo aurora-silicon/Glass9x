@@ -349,11 +349,38 @@ unsigned g9_hw_adapter(void)
 /* Fixed, page-aligned CPU-only slots precede the job allocator. Reserve
  * both before opening the queue so a later guest restart can reuse them. */
 /* Depth, upload, bound texture and a 1280 x 800 front buffer. */
+/* The BSP submits one job at a time. The last completed destination and
+ * read-only texels remain mapped until the next submission. CPU readback
+ * remains unconditional, even when the next upload can be skipped. */
+static struct {
+    unsigned color, depth, texture, width, height;
+    uint64_t target_bytes_saved, texture_bytes_saved;
+} resident;
+
+extern void g9_hw_reuse(unsigned, uint64_t, uint64_t);
+
+static void invalidate_all(void)
+{
+    resident.color = resident.depth = resident.texture = 0;
+}
+
+void g9_hw_cpu_write(unsigned command)
+{
+    switch (command) {
+    case G9_CLEAR:   resident.color = 0; break;
+    case G9_Z_CLEAR: resident.depth = 0; break;
+    case G9_BIND:    resident.texture = 0; break;
+    default:         invalidate_all(); break;
+    }
+}
+
 #define PLANE_BYTES (9u << 20)
 #define REF_BYTES (9u << 20)
 void *g9_hw_planes(unsigned size)
 {
     if (!pool.active || size > PLANE_BYTES) return NULL;
+    /* Called on every OPEN and before the aliasing VGA palette job. */
+    invalidate_all();
     if (!pool.cached_used) pool.cached_used = PLANE_BYTES + REF_BYTES;
     return PTR(pool.base + RETAIN_BYTES);
 }
@@ -413,10 +440,20 @@ static int render(const unsigned *v, unsigned w, unsigned h, unsigned *pixels,
         memcpy(PTR(packet)+G9_WORDS*4, palette, 64);
         memcpy(PTR(packet)+G9_WORDS*4+64, image, 0x40000);
     } else {
-        if (words) memcpy(PTR(packet)+G9_WORDS*4, image, words*4);
-        memcpy(PTR(dst), pixels, n*sizeof(*pixels));
+        if (resident.width != w || resident.height != h) invalidate_all();
+        if (words) {
+            /* COPY_RECT uses transient upload data, never the bound texture. */
+            if (flags == G9_COPY_RECT) resident.texture = 0;
+            if (!resident.texture) memcpy(PTR(packet)+G9_WORDS*4, image, words*4);
+            else resident.texture_bytes_saved += words*4;
+        }
+        if (!resident.color) memcpy(PTR(dst), pixels, n*4);
+        else resident.target_bytes_saved += n*4;
+        if (flags & 6u) {
+            if (!resident.depth) memcpy(PTR(dst)+n*4,depth,n*4);
+            else resident.target_bytes_saved += n*4;
+        }
     }
-    if (flags & 6u) memcpy(PTR(dst)+n*4,depth,n*4);
     int rc=g9_dispatch(PTR(arena),PTR(usc),w,h,payload,&bytes);
     if (rc || !bytes || bytes>sizeof(payload)) {
         g9_hw_log("encode-failed",(uint32_t)rc,w,h);
@@ -425,7 +462,10 @@ static int render(const unsigned *v, unsigned w, unsigned h, unsigned *pixels,
     barrier(NULL);
     uint32_t tag=++generation;
     unsigned draw = palette ? 0 : ++draws;
-    if (draw && draw<=512) {
+    /* The optional GL 1.1 mask and logic-op tests emit per-pixel repairs.
+     * Preserve a bounded full trace on the comparison build only. */
+    unsigned trace = draw && draw <= (expected ? 4096u : 512u);
+    if (trace) {
         g9_hw_log("submit",draw,w,h);
         g9_hw_log("state",draw,flags,words);
     }
@@ -437,7 +477,7 @@ static int render(const unsigned *v, unsigned w, unsigned h, unsigned *pixels,
         goto fail;
     }
     uint64_t elapsed=counter(NULL)-start;
-    if (draw && draw<=512) g9_hw_log("retired",draw,elapsed,config.counter_hz);
+    if (trace) g9_hw_log("retired",draw,elapsed,config.counter_hz);
     if (expected) {
         volatile uint32_t *data=(volatile uint32_t *)PTR(dst);
         uint32_t changed=0;
@@ -453,7 +493,16 @@ static int render(const unsigned *v, unsigned w, unsigned h, unsigned *pixels,
             }
             changed += pixel!=pixels[i];
         }
-        if (draw && draw<=512) g9_hw_log("matched",draw,n,changed);
+        if (trace) g9_hw_log("matched",draw,n,changed);
+    }
+    if (!palette) {
+        resident.width = w;
+        resident.height = h;
+        resident.color = 1;
+        if (flags & 6u) resident.depth = 1;
+        if (flags & 1u) resident.texture = 1;
+        if (trace && !(draw % 64))
+            g9_hw_reuse(draw,resident.target_bytes_saved,resident.texture_bytes_saved);
     }
     if (palette && (++desktop_frames<=4 || !(desktop_frames%128)))
         g9_hw_log(expected ? "desktop-checked" : "desktop",desktop_frames,tag,elapsed);

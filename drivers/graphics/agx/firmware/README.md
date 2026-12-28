@@ -117,3 +117,14 @@ There is no interrupt handler. The BSP services RTKit between submissions.
 An in-place guest restart retains the session. On failure or terminal exit
 the firmware requests power-off and retains all allocations until a full
 reboot. A failed power-off does not release GPU-visible memory.
+
+### Reuse across completed draws
+
+The firmware can reuse the previous color, depth and bound texture planes
+after a completed draw. The CPU still receives the result of every draw.
+Clear, CPU writes, texture binding and backing-store changes invalidate
+the corresponding plane. A transient rectangle copy must never alias
+the bound texture. Use comparison mode to exercise transitions.
+`[G9UPLOAD]` records cumulative target and texture upload bytes avoided for the
+logged draw prefix. These counters measure upload traffic only. They
+cannot establish rendering throughput or game frame rate.

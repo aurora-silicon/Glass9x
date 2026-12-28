@@ -27,10 +27,10 @@ resume and backlight control were outside this run.
    `make win9x-package win9x-graphics-package win9x-lab`. The graphics-aware
    Setup media check covered 16 applications and 513 imports for each of
    98 SE and Me.
-2. Prepare the matching private [CSM and radio overlay](../patches/win95/radio/)
-   per edition. Apply the graphics overlay last. Keep the matching firmware
-   payload and radio image together. The volatile boot hooks and operating
-   system media are external prerequisites.
+2. Build the [temporary desktop overlay](../patches/win9x/README.md) from
+   the pinned public Mu sources. Use a clean build tree for each edition,
+   keep the radio payload with its firmware, and disable internal storage.
+   Windows media and device firmware assets must be supplied locally.
 3. Use a fresh guest copy. Enable the [persistent disk exercise](../tools/win9x/lab/)
    only on 98 SE and Me. Use protected-mode IDE in PIO mode with DMA
    disabled. The second boot must retain the original RAM disk and read
@@ -431,3 +431,50 @@ submission timings, selected source digests and guest package hashes.
 It excludes raw logs, Windows images, game files and screenshots.
 
 The archive SHA-256 is `5de8c45b2112a952f887a9088d2d9e8d2894c95da48c2ec21ca8d97fad946202`.
+
+## Extended desktop and graphics verification
+
+The December 28 follow-up used the [pinned public Mu export](../patches/win9x/README.md)
+on the J516c with one x86 CPU, 768 MiB RAM and internal storage disabled.
+The earlier 239-draw results above describe a different package. The new
+[extended profile](../tools/win9x/lab/game-paths.md) adds GL 1.1 compatibility,
+D3D7 and fullscreen recovery exercises. Each edition passed first on the
+host and then on the physical M3 Max.
+
+Each hardware run matched **2,239 draws**, **162,982,912 color comparisons**
+and **3,798,016 depth comparisons** against the CPU reference. The game
+clients checked 80 additional GL cases and seven D3D7 groups, including
+nonzero mip sampling. DirectDraw exercised cooperative mode changes, flip
+and GDI surfaces, focus loss, D3D7 recovery and return to the desktop.
+These checks cover selected API paths. They do not certify conformance.
+
+| Guest | APM checks matched | Peak sensor | Target upload bytes avoided through draw 2,176 |
+| --- | ---: | ---: | ---: |
+| Windows 95 OSR2 | 1 | 84.6 °C | 639,209,472 |
+| Windows 98 SE | 2 | 84.3 °C | 638,877,696 |
+| Windows Me | 2 | 87.8 °C | 637,980,672 |
+
+The firmware reports cumulative savings every 64 draws. These counts
+measure avoided copies, with readback still enabled. They cannot predict
+game FPS. The onboard radio received DHCP acknowledgements on all three
+boots. The protected-mode disk client ran on 98 SE and Me. Each explicit
+CSM exit acknowledged SMC release and recorded AGX power-off code zero.
+This exercises firmware teardown. Windows menu shutdown remains a separate
+test.
+
+### Reproduce the extended checks
+
+Build `make win9x-graphics-extended-package`. The resulting 17 binaries
+include the original ten clients, five DLLs, G9EXT and DDFSTEST.
+[Lab instructions](../drivers/graphics/LAB.TXT) describe the order and
+[probe verification](../tools/win9x/lab/game-paths.md) covers the serial
+and power checks. Run one expanded suite per comparison boot. The
+[offline checkpoint procedure](../patches/win9x/README.md#reproduce-the-cold-checkpoint-test)
+also passed across two physical boots using a synthetic 504 MiB FAT16
+image. The second boot read the expected marker and reported no dirty
+blocks. No Wi-Fi session was exported.
+
+| Package | SHA-256 |
+| --- | --- |
+| Glass9x-G9R1-Lab-Extended.zip | `1dc732808ab3e9bdef85ebadfc4ff22e4660ba4c5e43223ae6620d97bbfd91ff` |
+| Glass9x-G9R1-Lab.zip | `3dcb69685f74d42af4d47905e7cc59fd0a2848242fce1a45968e27aab0106d48` |

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stage import ROOT, START, check, fingerprint, layout, version
 
 LIBRARIES = ("OPENGL32.DLL", "DDRAW.DLL", "G9XGPU.DLL", "G9XD3D.DLL", "G9XGL.DLL")
+EXTENDED = ("G9EXT.EXE", "DDFSTEST.EXE")
 APPLICATIONS = (
     "G9XGFX.EXE",
     "GLDEMO.EXE",
@@ -32,7 +33,7 @@ APPLICATIONS = (
 )
 
 
-def prepare(source, output, system=False):
+def prepare(source, output, system=False, extended=False):
     check(
         source.is_file() and not source.is_symlink(),
         "require an offline regular disk image",
@@ -58,7 +59,8 @@ def prepare(source, output, system=False):
         names = set(run("mdir", "-a", "-b", "::G9X/").upper().splitlines())
         check(b"::/G9X/G9START.EXE" in names, "expected a staged Glass9x lab disk")
         files = {}
-        for name in (*LIBRARIES, *APPLICATIONS):
+        optional = EXTENDED if extended else ()
+        for name in (*LIBRARIES, *APPLICATIONS, *optional):
             src = build / name
             check(src.is_file() and not src.is_symlink(), f"build {name} first")
             directory = "WINDOWS/SYSTEM" if system and name in LIBRARIES else "G9X"
@@ -106,5 +108,7 @@ if __name__ == "__main__":
         action="store_true",
         help="replace OpenGL and DirectDraw in the throwaway copy only",
     )
+    parser.add_argument("--extended", action="store_true",
+                        help="include G9EXT and the fullscreen recovery probe")
     args = parser.parse_args()
-    print(json.dumps(prepare(args.source, args.output, args.system_lab), indent=2))
+    print(json.dumps(prepare(args.source, args.output, args.system_lab, args.extended), indent=2))

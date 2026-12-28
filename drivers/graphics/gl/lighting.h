@@ -49,6 +49,9 @@ typedef struct {
     /* Lighting enable & light model */
     int lighting_enabled;
     int normalize_enabled;
+    int color_material_enabled;
+    GLenum color_material_face;
+    GLenum color_material_mode;
     int local_viewer;
     int two_side;            /* Always 0; nonzero rejected with GL_INVALID_OPERATION */
     float model_ambient[4];
@@ -69,6 +72,7 @@ typedef struct {
     float fog_density;       /* >= 0, default 1.0 */
     float fog_start;         /* default 0.0 */
     float fog_end;           /* default 1.0 */
+    float fog_index;         /* default 0.0 */
     float fog_color[4];      /* Clamped [0, 1], default (0, 0, 0, 0) */
 } G9LightState;
 
@@ -153,6 +157,9 @@ static void light_reset(void) {
 
     g_light.lighting_enabled = 0;
     g_light.normalize_enabled = 0;
+    g_light.color_material_enabled = 0;
+    g_light.color_material_face = GL_FRONT_AND_BACK;
+    g_light.color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     g_light.local_viewer = 0;
     g_light.two_side = 0;
     g9l_set4(g_light.model_ambient, 0.2f, 0.2f, 0.2f, 1.0f);
@@ -189,7 +196,30 @@ static void light_reset(void) {
     g_light.fog_density = 1.0f;
     g_light.fog_start = 0.0f;
     g_light.fog_end = 1.0f;
+    g_light.fog_index = 0.0f;
     g9l_set4(g_light.fog_color, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+static void g9l_apply_material_vec4(GLenum face, GLenum pname,
+                                    float c0, float c1, float c2, float c3);
+
+static void light_color_material_sync(const float *rgba) {
+    g9l_ensure_init();
+    if (!g_light.color_material_enabled || !rgba)
+        return;
+    g9l_apply_material_vec4(g_light.color_material_face,
+                            g_light.color_material_mode,
+                            rgba[0], rgba[1], rgba[2], rgba[3]);
+}
+
+static int light_fog_active(void) {
+    g9l_ensure_init();
+    return g_light.fog_enabled ? 1 : 0;
+}
+
+static unsigned light_fog_color_argb(void) {
+    g9l_ensure_init();
+    return pack_argb(g_light.fog_color[0], g_light.fog_color[1], g_light.fog_color[2]);
 }
 
 static int light_enable(GLenum cap, int enabled) {
@@ -204,6 +234,15 @@ static int light_enable(GLenum cap, int enabled) {
         g_light.normalize_enabled = flag;
         return 1;
     }
+    if (cap == GL_COLOR_MATERIAL) {
+        g_light.color_material_enabled = flag;
+        if (flag) {
+            G9GlContext *ctx = active_ctx();
+            if (ctx)
+                light_color_material_sync(ctx->cur_color);
+        }
+        return 1;
+    }
     if (cap == GL_FOG) {
         g_light.fog_enabled = flag;
         return 1;
@@ -212,7 +251,6 @@ static int light_enable(GLenum cap, int enabled) {
         g_light.lights[cap - GL_LIGHT0].enabled = flag;
         return 1;
     }
-    /* GL_COLOR_MATERIAL and all other caps remain unhandled (0). */
     return 0;
 }
 
@@ -224,6 +262,10 @@ static inline int light_is_enabled(GLenum cap, GLboolean *out_enabled) {
     }
     if (cap == GL_NORMALIZE) {
         if (out_enabled) *out_enabled = g_light.normalize_enabled ? GL_TRUE : GL_FALSE;
+        return 1;
+    }
+    if (cap == GL_COLOR_MATERIAL) {
+        if (out_enabled) *out_enabled = g_light.color_material_enabled ? GL_TRUE : GL_FALSE;
         return 1;
     }
     if (cap == GL_FOG) {
@@ -261,7 +303,13 @@ static int light_get(GLenum pname, GLfloat *values) {
         if (values) values[0] = g_light.fog_enabled ? 1.0f : 0.0f;
         return 1;
     case GL_COLOR_MATERIAL:
-        if (values) values[0] = 0.0f;
+        if (values) values[0] = g_light.color_material_enabled ? 1.0f : 0.0f;
+        return 1;
+    case GL_COLOR_MATERIAL_FACE:
+        if (values) values[0] = (GLfloat)g_light.color_material_face;
+        return 1;
+    case GL_COLOR_MATERIAL_PARAMETER:
+        if (values) values[0] = (GLfloat)g_light.color_material_mode;
         return 1;
     case GL_MAX_LIGHTS:
         if (values) values[0] = (GLfloat)G9L_MAX_LIGHTS;
@@ -291,6 +339,9 @@ static int light_get(GLenum pname, GLfloat *values) {
         return 1;
     case GL_FOG_END:
         if (values) values[0] = g_light.fog_end;
+        return 1;
+    case GL_FOG_INDEX:
+        if (values) values[0] = g_light.fog_index;
         return 1;
     case GL_FOG_COLOR:
         if (values) {
@@ -600,13 +651,100 @@ static void light_vertex(G9GlContext *ctx, ClipVert *vertex,
         }
 
         f = g9l_clamp01f(f);
+        vertex->fog = f;
         one_minus_f = 1.0f - f;
 
-        /* OpenGL 1.1 Section 3.10: fog blends RGB only; alpha is untouched. */
-        vertex->r = g9l_clamp01f(f * vertex->r + one_minus_f * g_light.fog_color[0]);
-        vertex->g = g9l_clamp01f(f * vertex->g + one_minus_f * g_light.fog_color[1]);
-        vertex->b = g9l_clamp01f(f * vertex->b + one_minus_f * g_light.fog_color[2]);
+        /* For textured triangles, G9_FOG blends post-texture in hardware
+         * (raster.h) so GL_REPLACE and GL_MODULATE both fog accurately.
+         * Untextured draws keep per-vertex fog so legacy G9_DRAW traces
+         * stay bit-identical. */
+        if (!ctx->tex2d_enabled && !ctx->tex1d_enabled) {
+            /* OpenGL 1.1 Section 3.10: fog blends RGB only; alpha is untouched. */
+            vertex->r = g9l_clamp01f(f * vertex->r + one_minus_f * g_light.fog_color[0]);
+            vertex->g = g9l_clamp01f(f * vertex->g + one_minus_f * g_light.fog_color[1]);
+            vertex->b = g9l_clamp01f(f * vertex->b + one_minus_f * g_light.fog_color[2]);
+        }
+    } else {
+        vertex->fog = 1.0f;
     }
+}
+
+static void light_eval_raster_color(float xe, float ye, float ze, float we,
+                                    float *out_rgba) {
+    G9GlContext *ctx = active_ctx();
+    g9l_ensure_init();
+    if (!ctx) return;
+    if (!g_light.lighting_enabled) {
+        out_rgba[0] = clamp01f(ctx->cur_color[0]);
+        out_rgba[1] = clamp01f(ctx->cur_color[1]);
+        out_rgba[2] = clamp01f(ctx->cur_color[2]);
+        out_rgba[3] = clamp01f(ctx->cur_color[3]);
+        return;
+    }
+    {
+        /* Temporarily evaluate lighting in eye space via a synthetic ClipVert. */
+        ClipVert cv;
+        int saved_fog = g_light.fog_enabled;
+        const float *m = ctx->mv_stack[ctx->mv_top];
+        float saved_m[16];
+        float eye_pt[4];
+        eye_pt[0] = xe; eye_pt[1] = ye; eye_pt[2] = ze; eye_pt[3] = we;
+        g9l_update_normal_matrix(m);
+        copy_mat(saved_m, m);
+        /* Evaluate with pre-transformed eye point while preserving cached normal_mat. */
+        cv.r = clamp01f(ctx->cur_color[0]);
+        cv.g = clamp01f(ctx->cur_color[1]);
+        cv.b = clamp01f(ctx->cur_color[2]);
+        cv.a = clamp01f(ctx->cur_color[3]);
+        cv.fog = 1.0f;
+        g_light.fog_enabled = 0;
+        {
+            /* Direct eye-space evaluation reusing the exact normal matrix from mv. */
+            float id[16];
+            float saved_nmat[9];
+            unsigned k;
+            for (k = 0u; k < 9u; k++) saved_nmat[k] = g_light.normal_mat[k];
+            identity_mat(id);
+            copy_mat(ctx->mv_stack[ctx->mv_top], id);
+            g_light.norm_mat_valid = 1;
+            for (k = 0u; k < 9u; k++) {
+                g_light.cached_mv3[k] = (k == 0u || k == 4u || k == 8u) ? 1.0f : 0.0f;
+                g_light.normal_mat[k] = saved_nmat[k];
+            }
+            light_vertex(ctx, &cv, eye_pt, ctx->cur_normal);
+            copy_mat(ctx->mv_stack[ctx->mv_top], saved_m);
+            g_light.norm_mat_valid = 0;
+        }
+        g_light.fog_enabled = saved_fog;
+        out_rgba[0] = cv.r;
+        out_rgba[1] = cv.g;
+        out_rgba[2] = cv.b;
+        out_rgba[3] = cv.a;
+    }
+}
+
+void APIENTRY glColorMaterial(GLenum face, GLenum mode) {
+    G9GlContext *ctx = active_ctx();
+    if (!ctx) return;
+    if (dlist_compiling()) {
+        dlist_rec_u2(G9DL_COLOR_MATERIAL, face, mode);
+        if (!dlist_exec_also()) return;
+    }
+    if (ctx->in_begin) { set_error(ctx, GL_INVALID_OPERATION); return; }
+    g9l_ensure_init();
+    if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) {
+        set_error(ctx, GL_INVALID_ENUM);
+        return;
+    }
+    if (mode != GL_EMISSION && mode != GL_AMBIENT && mode != GL_DIFFUSE &&
+        mode != GL_SPECULAR && mode != GL_AMBIENT_AND_DIFFUSE) {
+        set_error(ctx, GL_INVALID_ENUM);
+        return;
+    }
+    g_light.color_material_face = face;
+    g_light.color_material_mode = mode;
+    if (g_light.color_material_enabled)
+        light_color_material_sync(ctx->cur_color);
 }
 
 /* ---- Internal parameter setters with strict OpenGL 1.1 validation ---- */
@@ -713,6 +851,10 @@ void APIENTRY glLightf(GLenum light, GLenum pname, GLfloat param) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u2f1(G9DL_LIGHTF, light, pname, param);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -738,6 +880,21 @@ void APIENTRY glLightfv(GLenum light, GLenum pname, const GLfloat *params) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        if (params) {
+            float fv[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            if (pname == GL_AMBIENT || pname == GL_DIFFUSE ||
+                pname == GL_SPECULAR || pname == GL_POSITION) {
+                fv[0] = params[0]; fv[1] = params[1]; fv[2] = params[2]; fv[3] = params[3];
+            } else if (pname == GL_SPOT_DIRECTION) {
+                fv[0] = params[0]; fv[1] = params[1]; fv[2] = params[2];
+            } else {
+                fv[0] = params[0];
+            }
+            dlist_rec_u2f4(G9DL_LIGHTFV, light, pname, fv);
+        }
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -958,6 +1115,10 @@ void APIENTRY glMaterialf(GLenum face, GLenum pname, GLfloat param) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u2f1(G9DL_MATERIALF, face, pname, param);
+        if (!dlist_exec_also()) return;
+    }
     g9l_ensure_init();
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) {
         set_error(ctx, GL_INVALID_ENUM);
@@ -979,6 +1140,18 @@ void APIENTRY glMaterialfv(GLenum face, GLenum pname, const GLfloat *params) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        if (params) {
+            float fv[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            if (pname == GL_SHININESS) {
+                fv[0] = params[0];
+            } else {
+                fv[0] = params[0]; fv[1] = params[1]; fv[2] = params[2]; fv[3] = params[3];
+            }
+            dlist_rec_u2f4(G9DL_MATERIALFV, face, pname, fv);
+        }
+        if (!dlist_exec_also()) return;
+    }
     g9l_ensure_init();
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) {
         set_error(ctx, GL_INVALID_ENUM);
@@ -1016,6 +1189,21 @@ void APIENTRY glMaterialiv(GLenum face, GLenum pname, const GLint *params) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        if (params) {
+            float dl_fv[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            if (pname == GL_SHININESS) {
+                dl_fv[0] = (GLfloat)params[0];
+            } else {
+                dl_fv[0] = g9l_int_to_color(params[0]);
+                dl_fv[1] = g9l_int_to_color(params[1]);
+                dl_fv[2] = g9l_int_to_color(params[2]);
+                dl_fv[3] = g9l_int_to_color(params[3]);
+            }
+            dlist_rec_u2f4(G9DL_MATERIALFV, face, pname, dl_fv);
+        }
+        if (!dlist_exec_also()) return;
+    }
     g9l_ensure_init();
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK) {
         set_error(ctx, GL_INVALID_ENUM);
@@ -1136,6 +1324,10 @@ void APIENTRY glLightModeli(GLenum pname, GLint param) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u1f1(G9DL_LIGHT_MODELF, pname, (float)param);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1165,6 +1357,10 @@ void APIENTRY glLightModelf(GLenum pname, GLfloat param) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u1f1(G9DL_LIGHT_MODELF, pname, param);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1192,6 +1388,12 @@ void APIENTRY glLightModelfv(GLenum pname, const GLfloat *params) {
 
     if (!ctx)
         return;
+    if (pname == GL_LIGHT_MODEL_AMBIENT) {
+        if (dlist_compiling()) {
+            if (params) dlist_rec_u1f4(G9DL_LIGHT_MODELFV, pname, params);
+            if (!dlist_exec_also()) return;
+        }
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1213,6 +1415,19 @@ void APIENTRY glLightModeliv(GLenum pname, const GLint *params) {
 
     if (!ctx)
         return;
+    if (pname == GL_LIGHT_MODEL_AMBIENT) {
+        if (dlist_compiling()) {
+            if (params) {
+                float fv[4];
+                fv[0] = g9l_int_to_color(params[0]);
+                fv[1] = g9l_int_to_color(params[1]);
+                fv[2] = g9l_int_to_color(params[2]);
+                fv[3] = g9l_int_to_color(params[3]);
+                dlist_rec_u1f4(G9DL_LIGHT_MODELFV, pname, fv);
+            }
+            if (!dlist_exec_also()) return;
+        }
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1238,6 +1453,10 @@ void APIENTRY glFogi(GLenum pname, GLint param) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u1f1(G9DL_FOGF, pname, (float)param);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1281,6 +1500,10 @@ void APIENTRY glFogf(GLenum pname, GLfloat param) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u1f1(G9DL_FOGF, pname, param);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1325,6 +1548,12 @@ void APIENTRY glFogfv(GLenum pname, const GLfloat *params) {
 
     if (!ctx)
         return;
+    if (pname == GL_FOG_COLOR) {
+        if (dlist_compiling()) {
+            if (params) dlist_rec_u1f4(G9DL_FOGFV, pname, params);
+            if (!dlist_exec_also()) return;
+        }
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1350,6 +1579,19 @@ void APIENTRY glFogiv(GLenum pname, const GLint *params) {
 
     if (!ctx)
         return;
+    if (pname == GL_FOG_COLOR) {
+        if (dlist_compiling()) {
+            if (params) {
+                float fv[4];
+                fv[0] = g9l_int_to_color(params[0]);
+                fv[1] = g9l_int_to_color(params[1]);
+                fv[2] = g9l_int_to_color(params[2]);
+                fv[3] = g9l_int_to_color(params[3]);
+                dlist_rec_u1f4(G9DL_FOGFV, pname, fv);
+            }
+            if (!dlist_exec_also()) return;
+        }
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;

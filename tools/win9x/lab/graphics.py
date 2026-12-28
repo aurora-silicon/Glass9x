@@ -66,6 +66,23 @@ GAME_CLIENTS = {
 }
 
 
+# Optional post-QUALITY probes. Every draw must belong to exactly one
+# application and the complete trace must fit the firmware logging budget.
+EXTENDED = {
+    "DXCOMPAT": (b"[DXGAME] compat start", b"[DXGAME] compat PASS"),
+    "DDFSTEST": (b"[G9DDFS] start", b"[G9DDFS] done"),
+}
+EXTENDED_TARGETS = {
+    "DXCOMPAT": [(96, 64)] * 56,
+    "DDFSTEST": [(320, 240)] * 11 + [(640, 480)] * 6 + [(320, 240)] * 4,
+}
+
+
+def extended_suite(data):
+    return any(token in data for token in
+               (b"[G9LAB] DXCOMPAT ", b"[G9LAB] DDFSTEST ", b"[DXGAME] compat", b"[G9DDFS]"))
+
+
 # Match each application's render targets in submission order. DXGAME
 # recreates its device on a square surface after the main sequence.
 GAME_TARGETS = {
@@ -87,8 +104,35 @@ def game_targets(name, data):
     return targets
 
 
+def gl_compat(data):
+    return b"[G9LAB] GLCOMPAT " in data
+
+
+def verify_gl_compat(data, rounds):
+    # GLGAME /compat uses the same executable and logger as the base client.
+    # Validate each complete second invocation before excluding it from the
+    # ordinary client's unique-marker checks. Keep original AGX offsets intact.
+    expected = [
+        b"start", b"window ok", b"pf ok", b"ctx ok", b"vendor glass9x",
+        b"compat_overloads ok", b"compat_tex_fog ok", b"compat_clip_mat_mask ok",
+        b"compat_pixels ok", b"compat_dlist_eval_sf ok", b"cleanup ok",
+        b"compat summary pass=80 fail=0", b"PASS",
+    ]
+    blocks = re.compile(rb"\[G9LAB\] GLCOMPAT start\r?\n(.*?)\[G9LAB\] GLCOMPAT pass\r?\n", re.S)
+    matches = list(blocks.finditer(data))
+    if len(matches) != rounds or data.count(b"[G9LAB] GLCOMPAT ") != 2 * rounds:
+        raise ValueError("incomplete OpenGL compatibility run")
+    for m in matches:
+        if (b"[G9LAB]" in m[1] or re.findall(rb"\[GLGAME\] ([^\r\n]+)", m[1]) != expected):
+            raise ValueError("failed OpenGL compatibility results")
+    return blocks.sub(b"[G9LAB] GLCOMPAT verified\\n", data)
+
+
 def verify_clients(data, rounds, games=False, lightmaps=False, legacy=False):
     """Check the public API clients independently of optional shell markers."""
+    has_gl_compat = gl_compat(data)
+    if has_gl_compat:
+        data = verify_gl_compat(data, rounds)
     ordered = [
         b"[G9PIPE] start",
         b"[G9PIPE] texture pass",
@@ -189,6 +233,21 @@ def verify_clients(data, rounds, games=False, lightmaps=False, legacy=False):
             raise ValueError("game client reported a failure")
     if b"[QUALITY]" in data:
         ordered.extend([b"[QUALITY] start", b"[QUALITY] pass"])
+    if has_gl_compat:
+        ordered.append(b"[G9LAB] GLCOMPAT verified")
+    if extended_suite(data):
+        # Do not accept a single-level fallback as proof of a mip chain.
+        dx = [b"start", b"fog pass", b"stage pass", b"texgen pass", b"blend_zbias pass",
+              b"clip_sphere pass", b"stateblock pass", b"mipmap pass",
+              b"summary pass=7 fail=0", b"PASS"]
+        fs = [b"start", b"coop_modes pass", b"flip_gdi pass", b"focus_recovery pass",
+              b"d3d7_recovery pass", b"PASS", b"done"]
+        dx_marks = [b"[DXGAME] compat" + (b" " if v in (b"start", b"PASS") else b"_") + v for v in dx]
+        fs_marks = [b"[G9DDFS] " + v for v in fs]
+        if (re.findall(rb"\[DXGAME\] compat[^\r\n]+", data) != dx_marks * rounds or
+                re.findall(rb"\[G9DDFS\] [^\r\n]+", data) != fs_marks * rounds):
+            raise ValueError("incomplete or failed compatibility and fullscreen tests")
+        ordered.extend(dx_marks + fs_marks)
     if any(data.count(marker) != rounds for marker in ordered):
         raise ValueError("missing or repeated graphics client evidence")
     offset = 0
@@ -197,7 +256,7 @@ def verify_clients(data, rounds, games=False, lightmaps=False, legacy=False):
         if where < 0:
             raise ValueError("graphics clients out of order")
         offset = where + len(marker)
-    for name in (*CLIENTS, *GAME_CLIENTS, "QUALITY"):
+    for name in (*CLIENTS, *GAME_CLIENTS, "QUALITY", *EXTENDED):
         prefix = f"[G9LAB] {name} ".encode()
         if (
             prefix in data
@@ -247,6 +306,12 @@ def verify_extended(data, records, rounds, compare, check):
     if b"[QUALITY]" in data:
         client_marks["QUALITY"] = (b"[QUALITY] start", b"[QUALITY] pass")
         clients.append("QUALITY")
+    if gl_compat(data):
+        client_marks["GLCOMPAT"] = (b"[G9LAB] GLCOMPAT start", b"[G9LAB] GLCOMPAT pass")
+        clients.append("GLCOMPAT")
+    if extended_suite(data):
+        client_marks.update(EXTENDED)
+        clients.extend(EXTENDED)
     windows = []
     offset = 0
     for run in range(rounds):
@@ -317,6 +382,30 @@ def verify_extended(data, records, rounds, compare, check):
                 elapsed_ticks=done[3],
             )
         )
+    # Cumulative CPU-to-GPU bytes avoided. Old firmware has no counters.
+    # Check cadence, ordering and physical upper bounds against the draws.
+    uploads = []
+    pattern = rb"^\[G9UPLOAD\] (\d+) (\d+) (\d+)\r?$"
+    samples = list(re.finditer(pattern, data, re.M))
+    if b"[G9UPLOAD]" in data:
+        check(len(samples) == data.count(b"[G9UPLOAD]") == len(result) // 64,
+              "upload counter count mismatch")
+        prev_target = prev_texture = 0
+        for index, sample in enumerate(samples, 1):
+            tag, target, texture = map(int, sample.groups())
+            check(tag == 64 * index, "out-of-order upload counter")
+            pos = 6 + tag * stride
+            check(events[pos - 1][0] < sample.start() < (events[pos][0] if pos < len(events) else len(data)),
+                  "misplaced upload counter")
+            group = result[tag-64:tag]
+            max_target = sum(d["width"] * d["height"] * (8 if d["state"] & 6 else 4)
+                             for d in group)
+            max_texture = sum(d["texels"] * 4 for d in group if d["state"] & 1)
+            check(0 <= target - prev_target <= max_target and
+                  0 <= texture - prev_texture <= max_texture and not ((target | texture) & 3),
+                  "impossible upload savings")
+            uploads.append(dict(draws=tag, target_bytes_saved=target, texture_bytes_saved=texture))
+            prev_target, prev_texture = target, texture
     for _, _, name, run in windows:
         draws = [d for d in result if (d["application"], d["round"]) == (name, run)]
         states = [d["state"] for d in draws]
@@ -444,9 +533,14 @@ def verify_extended(data, records, rounds, compare, check):
             check([d["texels"] for d in draws] == texels, "wrong mip or texture size")
             check(all(d["width"] == d["height"] == 64 for d in draws),
                   "quality sampler dimensions")
-        elif name in GAME_CLIENTS:
+        elif name == "GLCOMPAT":
+            check(len(draws) == 1923 and all(d["width"] == 320 and d["height"] == 240 for d in draws),
+                  "incomplete GL compatibility trace")
+            check(not compare or any(d["changed"] for d in draws), "GL compatibility drew no pixels")
+        elif name in GAME_CLIENTS or name in EXTENDED:
+            expected = EXTENDED_TARGETS[name] if name in EXTENDED else game_targets(name, data)
             check(
-                [(d["width"], d["height"]) for d in draws] == game_targets(name, data),
+                [(d["width"], d["height"]) for d in draws] == expected,
                 f"{name} unexpected render targets or draw count",
             )
             check(
@@ -470,6 +564,7 @@ def verify_extended(data, records, rounds, compare, check):
         counter_hz=hz,
         reference_comparison=compare,
         desktop_frames_at_least=desktop[-1][2],
+        upload_savings=uploads,
         fill_24_guest_ms=list(map(int, fills)),
         draws=result,
         pixel_comparisons=sum(d["width"] * d["height"] for d in result)
@@ -501,7 +596,15 @@ def verify_agx(data, rounds, compare):
     ]
     check(len(records) == data.count(b"[G9AGX]"), "malformed GPU record")
     if b"[G9PIPE]" in data or any(r[1] == "state" for r in records):
-        return verify_extended(data, records, rounds, compare, check)
+        # An explicit CSM exit can append one terminal power record.
+        # Keep all other events in the stream for strict sequence checks.
+        closed = bool(records and records[-1][1] == "power-off")
+        if closed:
+            check(records.pop()[2] == 0, "GPU power-off failed")
+        result = verify_extended(data, records, rounds, compare, check)
+        if closed:
+            result["gpu_power_off"] = True
+        return result
     names = [r[1] for r in records]
     per_draw = ["submit", "retired", "matched"] if compare else ["submit", "retired"]
     check(
@@ -563,11 +666,29 @@ def verify_agx(data, rounds, compare):
     )
 
 
+# Guest COM1 output is byte-streamed. The input poll may print its own
+# complete firmware record mid-line. Never strip free-form text, faults,
+# standalone records or incomplete diagnostics. Hash the original capture.
+INPUT_POLL = re.compile(
+    rb"(?<=[^\r\n])\[INPUT\] kb=\d+ transitions=\d+ tp=\d+ moves=\d+ "
+    rb"ps2=\d+/\d+ mouse=\d+/\d+ cfg=[0-9a-fA-F]{2}\r?\n"
+    rb"(?:\[G9QUE\] fifo=\d+ head=\d+ tail=\d+ irq=\d+ M=\d+/\d+/\d+ "
+    rb"S=\d+/\d+/\d+ halted=\d+ flags=[0-9A-F]+ status=\d+ scan=\d+\r?\n"
+    rb"\[CSM-LIVE \d+s\] Insns=\d+ \(\d+ MIPS, CPUs=\d+/\d+\) Mode=0x[0-9A-F]+ "
+    rb"CS=[0-9A-F]+ RIP=0x[0-9A-F]+ CR3=0x[0-9A-F]+ VBE=0x[0-9A-F]+ Pres=\d+ "
+    rb"HWMMU\(4K=\d+ 2M=\d+ bail=\d+ cr3=\d+ fAll=\d+\)\r?\n)?(?=[^\r\n])"
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "serial", nargs="+", type=Path, help="COM1 captures in boot order"
     )
+    parser.add_argument("--require-gl-compat", action="store_true",
+                        help="require GLGAME /compat after QUALITY and before DXGAME /compat")
+    parser.add_argument("--require-extended", action="store_true",
+                        help="require DXGAME /compat and DDFSTEST after QUALITY")
     parser.add_argument("--rounds", type=int, choices=(1, 2), default=1)
     parser.add_argument(
         "--apple-gpu-log", type=Path, help="macOS GPU comparison host stderr"
@@ -611,6 +732,11 @@ def main():
     parser.add_argument("--require-lightmap", action="store_true",
                         help="also require a second map allocated with a stage-one hint")
     args = parser.parse_args()
+    if args.require_gl_compat:
+        args.require_extended = True
+    if args.require_extended:
+        args.require_lightmap = True
+        args.require_games = True
     if args.require_lightmap:
         args.require_atlas = True
     if args.require_atlas:
@@ -629,8 +755,9 @@ def main():
     captures = []
     for path in args.serial:
         data = path.read_bytes()
-        captures.append(data)
         inputs.append(hashlib.sha256(data).hexdigest())
+        data = INPUT_POLL.sub(b"", data)
+        captures.append(data)
         events.extend(MARKER.findall(data))
         if b"[G9AGX]" in data:
             hardware.append(data)
@@ -650,6 +777,18 @@ def main():
         "serial_sha256": inputs,
         "verified_steps_per_round": PROBES,
     }
+    if args.require_gl_compat and not gl_compat(data):
+        parser.error("missing GLGAME /compat")
+    if gl_compat(data):
+        report["gl_compat_checks"] = 80
+        args.require_games = True
+        args.require_quality = True
+    if args.require_extended and not extended_suite(data):
+        parser.error("missing extended tests")
+    if extended_suite(data):
+        report["extended_clients"] = list(EXTENDED)
+        args.require_games = True
+        args.require_quality = True
     if args.require_spot and data.count(b"[DXGAME] spot pass") != args.rounds:
         parser.error("missing or repeated spotlight results")
     if args.require_materials and any(
@@ -736,6 +875,11 @@ def main():
                 expected_sizes.append(4096)
             if b"[QUALITY] lightmap hint pass" in data:
                 expected_sizes.append(4096)
+        if gl_compat(data):
+            expected_sizes += [320 * 240] * 1923
+        if extended_suite(data):
+            for targets in EXTENDED_TARGETS.values():
+                expected_sizes.extend(w * h for w, h in targets)
         if (
             len(gpu) != 1
             or log.count(b"[G9GPU]") != 1 + len(draws)

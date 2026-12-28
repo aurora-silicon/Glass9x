@@ -22,10 +22,12 @@ and general GDI drawing operations remain unchanged.
 These are partial implementations. There is no registered OpenGL ICD or
 DirectDraw HAL. The DirectDraw 1, 2 and 7 interfaces share surface data.
 The software vertex stage supports directional, point and spot lights with
-ambient, diffuse and emissive material colors. Hardware transform and
-lighting, D3D mipmaps, table fog and trilinear sampling remain unavailable.
-For textured triangles, GL can select the nearest supplied mip level.
-The minification decision uses one screen-space footprint per triangle.
+ambient, diffuse and emissive material colors. Direct3D 7 supports vertex
+and range fog. Both GL and D3D can select a single supplied mip level per
+triangle. DirectDraw exposes linked texture levels for D3D, which supports
+a maximum mip level and LOD bias. Hardware transform and lighting, table
+fog and trilinear sampling remain unavailable. See the [D3D details](d3d/)
+and [fullscreen and mipmap checks](../../tools/win9x/lab/game-paths.md).
 The sampler accepts 131,072 texels per image. Long GL atlases may use
 up to 1,024 texels on one axis within that bound. D3D retains a 256 × 256
 limit and accepts RGB565, XRGB and ARGB.

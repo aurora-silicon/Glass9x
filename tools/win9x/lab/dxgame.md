@@ -232,6 +232,73 @@ recovery is listed below before writing code.
       and complete a fresh `DirectDrawCreateEx` -> `IDirect3D7` ->
       `IDirect3DDevice7` render-and-readback cycle.
 
+### G. Opt-In Compatibility Suite (`/compat`) Failure Modes
+
+Default invocation (`DXGAME.EXE` with no flags) remains strictly untouched (11
+phases, 6 probes, 72 draws, identical COM1 markers) so existing J516c lab draw
+counters never drift. Passing `/compat` (or `-compat`) executes an independent
+7-phase public `DDRAW.DLL` / `IDirect3DDevice7` suite covering:
+
+22. **FM-G1: Vertex fog regressions (`EXP`, `EXP2`, `RANGEFOGENABLE`, `D3DLVERTEX`, `FLAT`)**
+    - *Failure*: Wrong sign/exponent in `EXP`/`EXP2`, ignoring `RANGEFOGENABLE`
+      (using `|z|` instead of Euclidean eye distance), losing `D3DLVERTEX`
+      specular fog when `FOGVERTEXMODE == NONE`, or losing flat-shaded fog
+      after clipping; or falsely accepting unsupported `FOGTABLEMODE`.
+    - *Check* (`compat_fog`): Render distinct red quads against blue fog testing
+      `EXP`, `EXP2`, eye-Z vs range fog separation, `D3DLVERTEX` flat fog, and
+      `FOGTABLEMODE != NONE` rejection.
+
+23. **FM-G2: Stage-0 combiner (`TEXTUREFACTOR`, `COMPLEMENT`, `ALPHAREPLICATE`, legacy `TEXTUREMAPBLEND`)**
+    - *Failure*: Ignoring `TEXTUREFACTOR`, applying modifiers in wrong order,
+      failing untextured `TFACTOR` draws, or accepting unsupported RGBA texture
+      alpha discard.
+    - *Check* (`compat_stage`): Verify `SELECTARG1(TFACTOR)` with `COMPLEMENT`
+      and `ALPHAREPLICATE`, `MODULATE(TEX, TFACTOR)`, legacy `D3DTBLEND_DECAL`,
+      and `ValidateDevice` rejection of RGBA alpha discard.
+
+24. **FM-G3: Multi-UV (`D3DFVF_TEX2`), `TEXTURE0` transform, and camera-space texgen**
+    - *Failure*: Hardcoding UV set 0, dropping `D3DTRANSFORMSTATE_TEXTURE0`
+      translation row (`_31/_32` for 2D passthru vs `_41/_42` for 3D texgen),
+      omitting inverse-transpose on `CAMERASPACENORMAL`, or accepting
+      unsupported `D3DTTFF_PROJECTED`.
+    - *Check* (`compat_texgen`): Verify `TEXCOORDINDEX=1` on `D3DFVF_TEX2`,
+      `D3DTTFF_COUNT2` translation, `CAMERASPACENORMAL` / `CAMERASPACEPOSITION`
+      / `CAMERASPACEREFLECTIONVECTOR`, and `D3DTTFF_PROJECTED` rejection.
+
+25. **FM-G4: Extended blend modes (`DESTCOLOR/ZERO`, `BOTHSRCALPHA`, `ZERO/ONE`) & `ZBIAS`**
+    - *Failure*: Rejecting `DESTCOLOR/ZERO` or `BOTHSRCALPHA`, writing color on
+      `ZERO/ONE`, failing to reject `ZERO/ONE` when `ALPHATESTENABLE == TRUE`,
+      or ignoring `D3DRENDERSTATE_ZBIAS` on coplanar geometry.
+    - *Check* (`compat_blend_zbias`): Verify exact multiply/blend readback,
+      `ZERO/ONE` depth-only occlusion + alpha-test rejection, and `ZBIAS`
+      coplanar overwrite.
+
+26. **FM-G5: User clip planes & `ComputeSphereVisibility`**
+    - *Failure*: Clipping against wrong world/model space plane, leaking
+      pixels across an active clip plane, or returning wrong union/intersection
+      bits in `ComputeSphereVisibility`.
+    - *Check* (`compat_clip_sphere`): Clip a world quad with `SetClipPlane(0)`
+      + `CLIPPLANEENABLE=1`, verify clipped/unclipped pixels and sphere
+      visibility flags, and verify out-of-range clip plane index rejection.
+
+27. **FM-G6: StateBlocks (`Begin/End`, `Create`, `Apply`, `Capture`, `Delete`) & `Load`**
+    - *Failure*: Live state mutation during `BeginStateBlock`, stale state after
+      `ApplyStateBlock`/`CaptureStateBlock`, use-after-delete succeeding, or
+      `Load` failing to copy/refresh a bound texture.
+    - *Check* (`compat_stateblock_load`): Verify `CreateStateBlock(ALL)`,
+      `Begin`/`End`/`Apply`/`Capture`/`Delete`, and `Load` subrect/full refresh.
+
+28. **FM-G7: Mipmap stage validation and COM mipmap chain selection**
+    - *Failure*: Accepting unsupported `D3DTFP_LINEAR`, failing `D3DTFP_POINT` /
+      `MAXMIPLEVEL` / `MIPMAPLODBIAS`, or breaking when `DDRAW.DLL` returns
+      `DDERR_NOMIPMAPHW` for `DDSCAPS_MIPMAP` surface creation.
+    - *Check* (`compat_mipmap`): Always validate `MIPFILTER`/`MAXMIPLEVEL`/
+      `MIPMAPLODBIAS` states; probe `CreateSurface(DDSCAPS_MIPMAP)` and either
+      verify multi-level mip selection (`[DXGAME] compat_mipmap pass`) or verify
+      single-level `D3DTFP_POINT` draw and honestly emit
+      `[DXGAME] compat_mipmap skip ddraw_nomipmaphw`. The extended verifier
+      requires the actual multi-level result. A skip is diagnostic only.
+
 ---
 
 ## Independent Phases & Sanitized COM1 Diagnostics
@@ -262,9 +329,22 @@ before `enum_dev pass`, then `point pass`, `spot pass` and `material pass`
 before `xyzrhw pass`. A failed probe counts as a failure. Successful
 probes leave the number of main phases at 11.
 
-Every run also emits `[DXGAME] start` at entry and
+Every default run also emits `[DXGAME] start` at entry and
 `[DXGAME] summary pass=<P> fail=<F>` before the final `[DXGAME] PASS` or
 `[DXGAME] FAIL` line.
+
+When invoked with `/compat` (or `-compat`), `DXGAME.EXE` runs only the opt-in
+7-phase compatibility suite and emits:
+- `[DXGAME] compat start`
+- `[DXGAME] compat_fog pass` / `fail ...`
+- `[DXGAME] compat_stage pass` / `fail ...`
+- `[DXGAME] compat_texgen pass` / `fail ...`
+- `[DXGAME] compat_blend_zbias pass` / `fail ...`
+- `[DXGAME] compat_clip_sphere pass` / `fail ...`
+- `[DXGAME] compat_stateblock_load pass` / `fail ...`
+- `[DXGAME] compat_mipmap pass` / `[DXGAME] compat_mipmap skip ddraw_nomipmaphw` / `fail ...`
+- `[DXGAME] compat_summary pass=<P> fail=<F>`
+- `[DXGAME] compat PASS` (exit `0`) / `[DXGAME] compat FAIL` (exit `1`)
 
 ---
 
@@ -302,14 +382,14 @@ i686-w64-mingw32-gcc \
 
 ### Verification Record
 
-- **Type:** Private scratch crossbuild and static PE32 / IAT / i486 ISA / stack-frame verification only (no hardware/guest execution or repository build integration performed).
-- **Compiler:** `i686-w64-mingw32-gcc (GCC) 16.2.0`
+- **Type:** Private temp-archive crossbuild and static PE32 / IAT / i486 ISA / stack-frame verification only (no physical J516c or Windows 95 OSR2 / 98 SE / Me guest execution performed in this step; default and `/compat` device paths were also exercised on host via `g9xd3d.c` + `drivers/graphics/raster.h` under ASan + UBSan).
+- **Compiler:** `i686-w64-mingw32-gcc`
 - **Target:** Win32 PE32 (`pei-i386`), OS/subsystem `4.0` (`Windows GUI`), Intel `i486`, no CRT, entry `_WinMainCRTStartup@0`.
-- **Verified scratch binary (`DXGAME.EXE`):**
-  - Size: `59,392` bytes, SHA-256 `c1f09efccacdd93ea020c476bf798a3a6fefdf9fd3c400dcc0ddd5c56259f4e9` (identical under both `drivers/graphics/Makefile` flags and strict `-std=gnu99 -Wconversion -Wshadow -mno-sse -mno-mmx -fno-builtin` flags).
-  - Non-zero PE32 `BaseOfData` (`0x00008000`).
+- **Verified temp-archive binary (`DXGAME.EXE`):**
+  - Size: `82,944` bytes, SHA-256 `b8000f1ae61bf442653289c3bf5e55002107b2ff688b4819ad163f5b57b5e6cb` (identical bit-for-bit under both `drivers/graphics/Makefile` flags and strict `-std=gnu99 -Wconversion -Wshadow -mno-sse -mno-mmx -fno-builtin` flags).
+  - Non-zero PE32 `BaseOfData` (`0x0000d000`).
   - Imports strictly standard Win95 RTM / DirectX 7 symbols:
     - `ddraw.dll`: `DirectDrawCreate`, `DirectDrawCreateEx`
-    - `KERNEL32.dll`: `ExitProcess`, `GetModuleHandleA`, `GetVersionExA`, `SetErrorMode`
+    - `KERNEL32.dll`: `ExitProcess`, `GetCommandLineA`, `GetModuleHandleA`, `GetVersionExA`, `SetErrorMode`
     - `USER32.dll`: `CreateWindowExA`, `DestroyWindow`
-  - Zero CRT, `libgcc`, post-Win95, or private Glass9x imports; zero non-i486 opcodes; maximum stack frame `756` bytes (`< 4096`).
+  - Zero CRT, `libgcc`, post-Win95, or private Glass9x imports; zero non-i486 opcodes; maximum stack frame `804` bytes (`< 4096`).

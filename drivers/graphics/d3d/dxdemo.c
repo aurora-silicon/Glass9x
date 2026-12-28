@@ -49,6 +49,9 @@ typedef struct DemoSurface7 {
     DWORD height;
     LONG pitch;
     DWORD locked;
+    DWORD caps;
+    DWORD mip_count;
+    struct DemoSurface7 *next_mip;
     DDPIXELFORMAT ddpf;
     void *pixels;
 } DemoSurface7;
@@ -114,8 +117,12 @@ static HRESULT STDMETHODCALLTYPE surf_GetSurfaceDesc(
     lpDDSurfaceDesc->dwHeight = s->height;
     lpDDSurfaceDesc->lPitch = s->pitch;
     lpDDSurfaceDesc->ddpfPixelFormat = s->ddpf;
-    lpDDSurfaceDesc->ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY;
+    lpDDSurfaceDesc->ddsCaps.dwCaps = s->caps;
     lpDDSurfaceDesc->ddsCaps.dwCaps2 = 0u;
+    if (s->mip_count > 0u) {
+        lpDDSurfaceDesc->dwFlags |= DDSD_MIPMAPCOUNT;
+        lpDDSurfaceDesc->dwMipMapCount = s->mip_count;
+    }
     return DD_OK;
 }
 
@@ -167,7 +174,21 @@ static HRESULT STDMETHODCALLTYPE surf_DeleteAttachedSurface(IDirectDrawSurface7 
 static HRESULT STDMETHODCALLTYPE surf_EnumAttachedSurfaces(IDirectDrawSurface7 *T, LPVOID a, LPDDENUMSURFACESCALLBACK7 b) { (void)T; (void)a; (void)b; return DDERR_UNSUPPORTED; }
 static HRESULT STDMETHODCALLTYPE surf_EnumOverlayZOrders(IDirectDrawSurface7 *T, DWORD a, LPVOID b, LPDDENUMSURFACESCALLBACK7 c) { (void)T; (void)a; (void)b; (void)c; return DDERR_UNSUPPORTED; }
 static HRESULT STDMETHODCALLTYPE surf_Flip(IDirectDrawSurface7 *T, LPDIRECTDRAWSURFACE7 a, DWORD b) { (void)T; (void)a; (void)b; return DDERR_UNSUPPORTED; }
-static HRESULT STDMETHODCALLTYPE surf_GetAttachedSurface(IDirectDrawSurface7 *T, LPDDSCAPS2 a, LPDIRECTDRAWSURFACE7 *b) { (void)T; (void)a; if (b) *b = NULL; return DDERR_UNSUPPORTED; }
+static HRESULT STDMETHODCALLTYPE surf_GetAttachedSurface(
+    IDirectDrawSurface7 *T,
+    LPDDSCAPS2 a,
+    LPDIRECTDRAWSURFACE7 *b)
+{
+    DemoSurface7 *s = (DemoSurface7 *)T;
+    if (b) *b = NULL;
+    if (!a || !b) return DDERR_INVALIDPARAMS;
+    if (s->next_mip != NULL && (a->dwCaps & DDSCAPS_MIPMAP) != 0u) {
+        ++s->next_mip->refcount;
+        *b = &s->next_mip->iface;
+        return DD_OK;
+    }
+    return DDERR_NOTFOUND;
+}
 static HRESULT STDMETHODCALLTYPE surf_GetBltStatus(IDirectDrawSurface7 *T, DWORD a) { (void)T; (void)a; return DDERR_UNSUPPORTED; }
 static HRESULT STDMETHODCALLTYPE surf_GetCaps(IDirectDrawSurface7 *T, LPDDSCAPS2 a) { (void)T; (void)a; return DDERR_UNSUPPORTED; }
 static HRESULT STDMETHODCALLTYPE surf_GetClipper(IDirectDrawSurface7 *T, LPDIRECTDRAWCLIPPER *a) { (void)T; if (a) *a = NULL; return DDERR_UNSUPPORTED; }
@@ -286,6 +307,9 @@ static void init_demo_surface(
     s->width = width;
     s->height = height;
     s->pitch = pitch;
+    s->caps = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY;
+    s->mip_count = 0u;
+    s->next_mip = NULL;
     s->pixels = pixels;
     s->ddpf.dwSize = (DWORD)sizeof(DDPIXELFORMAT);
     s->ddpf.dwFlags = flags;
@@ -435,22 +459,35 @@ static int check_com_and_caps(IDirect3DDevice7 *dev) {
         caps.dwMaxTextureHeight != G9D3D_MAX_TEX_DIM ||
         caps.dwMaxTextureRepeat != 32u ||
         caps.dwStencilCaps != 0u ||
-        (caps.dwFVFCaps & D3DFVFCAPS_TEXCOORDCOUNTMASK) != 1u ||
+        (caps.dwFVFCaps & D3DFVFCAPS_TEXCOORDCOUNTMASK) != 8u ||
         caps.wMaxTextureBlendStages != 1u || caps.wMaxSimultaneousTextures != 1u ||
+        caps.wMaxUserClipPlanes != 6u ||
         (caps.dpcTriCaps.dwMiscCaps & D3DPMISCCAPS_MASKZ) == 0u ||
-        caps.dpcTriCaps.dwRasterCaps != (D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_FOGVERTEX) ||
+        caps.dpcTriCaps.dwRasterCaps !=
+            (D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_SUBPIXEL |
+             D3DPRASTERCAPS_ZBIAS | D3DPRASTERCAPS_FOGVERTEX |
+             D3DPRASTERCAPS_FOGRANGE | D3DPRASTERCAPS_MIPMAPLODBIAS) ||
         caps.dpcTriCaps.dwZCmpCaps != 0xffu ||
         caps.dpcTriCaps.dwAlphaCmpCaps != 0xffu ||
         caps.dpcTriCaps.dwSrcBlendCaps !=
-            (D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA) ||
+            (D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCALPHA |
+             D3DPBLENDCAPS_DESTCOLOR | D3DPBLENDCAPS_BOTHSRCALPHA) ||
         caps.dpcTriCaps.dwDestBlendCaps !=
             (D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR | D3DPBLENDCAPS_INVSRCCOLOR |
              D3DPBLENDCAPS_INVSRCALPHA) ||
+        caps.dpcTriCaps.dwShadeCaps !=
+            (D3DPSHADECAPS_COLORFLATRGB | D3DPSHADECAPS_COLORGOURAUDRGB |
+             D3DPSHADECAPS_ALPHAFLATBLEND | D3DPSHADECAPS_ALPHAGOURAUDBLEND |
+             D3DPSHADECAPS_FOGFLAT | D3DPSHADECAPS_FOGGOURAUD) ||
         (caps.dpcTriCaps.dwTextureCaps & D3DPTEXTURECAPS_PERSPECTIVE) == 0u ||
         (caps.dpcTriCaps.dwTextureCaps & D3DPTEXTURECAPS_ALPHA) == 0u ||
         caps.dpcTriCaps.dwTextureFilterCaps !=
             (D3DPTFILTERCAPS_LINEAR | D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR |
-             D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT) ||
+             D3DPTFILTERCAPS_NEAREST | D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT |
+             D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPNEAREST | D3DPTFILTERCAPS_MIPLINEAR) ||
+        caps.dpcTriCaps.dwTextureBlendCaps !=
+            (D3DPTBLENDCAPS_DECAL | D3DPTBLENDCAPS_MODULATE |
+             D3DPTBLENDCAPS_MODULATEALPHA | D3DPTBLENDCAPS_COPY) ||
         caps.dpcTriCaps.dwTextureAddressCaps !=
             (D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_INDEPENDENTUV) ||
         caps.dwTextureOpCaps !=
@@ -636,8 +673,14 @@ static int check_validation_and_unsupported(IDirect3DDevice7 *dev) {
         D3D_OK) {
         return 0;
     }
-    if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_SRCBLEND, D3DBLEND_DESTCOLOR) !=
+    if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_SRCBLEND, D3DBLEND_DESTALPHA) !=
         DDERR_UNSUPPORTED) {
+        return 0;
+    }
+    if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_SRCBLEND, D3DBLEND_DESTCOLOR) !=
+        D3D_OK ||
+        IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_SRCBLEND, D3DBLEND_SRCALPHA) !=
+        D3D_OK) {
         return 0;
     }
     if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_DESTBLEND, D3DBLEND_ONE) !=
@@ -691,6 +734,19 @@ static int check_validation_and_unsupported(IDirect3DDevice7 *dev) {
         IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MINFILTER, D3DTFN_POINT) != D3D_OK)
         return 0;
     if (IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MIPFILTER, D3DTFP_POINT) !=
+        D3D_OK ||
+        IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MIPFILTER, D3DTFP_NONE) !=
+        D3D_OK ||
+        IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MIPFILTER, D3DTFP_LINEAR) !=
+        DDERR_UNSUPPORTED) {
+        return 0;
+    }
+    if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_LINEAR) !=
+        DDERR_UNSUPPORTED) {
+        return 0;
+    }
+    if (IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_COLORARG1,
+                                              D3DTA_TEXTURE | D3DTA_COMPLEMENT) !=
         DDERR_UNSUPPORTED) {
         return 0;
     }
@@ -739,13 +795,13 @@ static int check_validation_and_unsupported(IDirect3DDevice7 *dev) {
         return 0;
     }
 
-    /* Invalid FVF (including TEX2), unsupported primitive type, bad vertex Z/NaN, bad index. */
+    /* Invalid FVF (TEX9 > 8), unsupported primitive type, bad vertex Z/NaN, bad index. */
     if (IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_NORMAL,
                                        tri, 3u, 0u) != D3DERR_INVALIDVERTEXFORMAT) {
         return 0;
     }
     if (IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLELIST,
-                                       D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2,
+                                       D3DFVF_XYZRHW | D3DFVF_DIFFUSE | (9u << D3DFVF_TEXCOUNT_SHIFT),
                                        tri, 3u, 0u) != D3DERR_INVALIDVERTEXFORMAT) {
         return 0;
     }
@@ -1138,6 +1194,245 @@ static int verify_extended_features(IDirect3DDevice7 *dev) {
         IDirect3DDevice7_SetTexture(dev, 0u, NULL) != D3D_OK ||
         xrgb_surf.refcount != 1) {
         return 0;
+    }
+
+    /* 4. Multi-level COM mipmap chain (4x4 Red -> 2x2 Green -> 1x1 Blue),
+     *    D3DTFP_POINT, MAXMIPLEVEL, MIPMAPLODBIAS, legacy TEXTUREMIN,
+     *    cyclic/incomplete rejection, and IDirect3DDevice7::Load. */
+    {
+        DemoSurface7 m0, m1, m2, bad_m0, bad_m1, src_m0, src_m1;
+        DWORD px0[16], px1[4], px2[1], spx0[16], spx1[4];
+        DWORD k;
+        union { float f; DWORD u; } bias;
+
+        for (k = 0u; k < 16u; ++k) { px0[k] = 0xFFFF0000u; spx0[k] = 0xFF00FFFFu; }
+        for (k = 0u; k < 4u; ++k)  { px1[k] = 0xFF00FF00u; spx1[k] = 0xFFFF00FFu; }
+        px2[0] = 0xFF0000FFu;
+
+        init_demo_surface(&m0, 4u, 4u, 16, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, px0);
+        init_demo_surface(&m1, 2u, 2u,  8, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, px1);
+        init_demo_surface(&m2, 1u, 1u,  4, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, px2);
+        m0.caps |= DDSCAPS_MIPMAP | DDSCAPS_COMPLEX; m0.mip_count = 3u; m0.next_mip = &m1;
+        m1.caps |= DDSCAPS_MIPMAP; m1.next_mip = &m2;
+        m2.caps |= DDSCAPS_MIPMAP; m2.next_mip = NULL;
+
+        if (IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_ADDRESS, D3DTADDRESS_WRAP) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_COLOROP, D3DTOP_SELECTARG1) != D3D_OK ||
+            IDirect3DDevice7_SetTexture(dev, 0u, &m0.iface) != D3D_OK ||
+            m0.refcount != 2 || m1.refcount != 1 || m2.refcount != 1) {
+            return 0;
+        }
+
+        /* Bad mip chain (cyclic & incomplete) must fail atomically leaving m0 live. */
+        init_demo_surface(&bad_m0, 4u, 4u, 16, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, px0);
+        init_demo_surface(&bad_m1, 2u, 2u,  8, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, px1);
+        bad_m0.caps |= DDSCAPS_MIPMAP | DDSCAPS_COMPLEX; bad_m0.mip_count = 3u; bad_m0.next_mip = &bad_m1;
+        bad_m1.caps |= DDSCAPS_MIPMAP; bad_m1.next_mip = &bad_m0; /* cycle */
+        if (SUCCEEDED(IDirect3DDevice7_SetTexture(dev, 0u, &bad_m0.iface)) ||
+            bad_m0.refcount != 1 || bad_m1.refcount != 1) {
+            return 0;
+        }
+        bad_m1.next_mip = NULL; /* declared 3, only 2 attached */
+        if (SUCCEEDED(IDirect3DDevice7_SetTexture(dev, 0u, &bad_m0.iface)) ||
+            bad_m0.refcount != 1 || bad_m1.refcount != 1 || m0.refcount != 2) {
+            return 0;
+        }
+
+        /* 8x8 quad with U,V in [0, 8]: 4*8 / 8 = 4 texels/px -> level 2 (Blue) with MIPFILTER=POINT,
+         * level 0 (Red) with MIPFILTER=NONE. */
+        init_tl_vertex_uv(&q[0], 10.0f, 18.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 8.0f);
+        init_tl_vertex_uv(&q[1], 10.0f, 10.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+        init_tl_vertex_uv(&q[2], 18.0f, 18.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 8.0f, 8.0f);
+        init_tl_vertex_uv(&q[3], 18.0f, 10.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 8.0f, 0.0f);
+        if (IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MIPFILTER, D3DTFP_POINT) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 14u, 14u, &p) != D3D_OK || p != 0xFF0000FFu) {
+            return 0;
+        }
+
+        /* Negative LOD bias (-1.0f) shifts 4 texels/px -> 2 texels/px -> level 1 (Green). */
+        bias.f = -1.0f;
+        if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_MIPMAPLODBIAS, bias.u) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 14u, 14u, &p) != D3D_OK || p != 0xFF00FF00u) {
+            return 0;
+        }
+        bias.f = 0.0f;
+        if (IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MIPMAPLODBIAS, bias.u) != D3D_OK) {
+            return 0;
+        }
+
+        /* Magnified quad (40x40, UV [0,1]): level 0 (Red), then MAXMIPLEVEL=1 forces Green. */
+        init_tl_vertex_uv(&q[0], 10.0f, 50.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f);
+        init_tl_vertex_uv(&q[1], 10.0f, 10.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+        init_tl_vertex_uv(&q[2], 50.0f, 50.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f);
+        init_tl_vertex_uv(&q[3], 50.0f, 10.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f);
+        if (IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 30u, 30u, &p) != D3D_OK || p != 0xFFFF0000u ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MAXMIPLEVEL, 1u) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 30u, 30u, &p) != D3D_OK || p != 0xFF00FF00u) {
+            return 0;
+        }
+
+        /* IDirect3DDevice7::Load copies both level 0 and attached level 1 & refreshes bound tex0. */
+        init_demo_surface(&src_m0, 4u, 4u, 16, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, spx0);
+        init_demo_surface(&src_m1, 2u, 2u,  8, 32u, DDPF_RGB, 0xFF0000u, 0xFF00u, 0xFFu, 0u, spx1);
+        src_m0.caps |= DDSCAPS_MIPMAP | DDSCAPS_COMPLEX; src_m0.mip_count = 2u; src_m0.next_mip = &src_m1;
+        src_m1.caps |= DDSCAPS_MIPMAP; src_m1.next_mip = NULL;
+        if (IDirect3DDevice7_Load(dev, &m0.iface, NULL, &src_m0.iface, NULL, 0u) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 30u, 30u, &p) != D3D_OK || p != 0xFFFF00FFu ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_TEXTUREMIN, D3DFILTER_NEAREST) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_MAXMIPLEVEL, 0u) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 30u, 30u, &p) != D3D_OK || p != 0xFF00FFFFu ||
+            IDirect3DDevice7_SetTexture(dev, 0u, NULL) != D3D_OK ||
+            m0.refcount != 1 || m1.refcount != 1 || m2.refcount != 1 ||
+            src_m0.refcount != 1 || src_m1.refcount != 1) {
+            return 0;
+        }
+    }
+
+    /* 5. 16-bit A4R4G4B4 & A1R5G5B5 decoding + TEXTUREFACTOR + DESTCOLOR/ZERO blend. */
+    {
+        DemoSurface7 tex4444, tex1555;
+        WORD px4444[4] = { 0x8F00u, 0x8F00u, 0x8F00u, 0x8F00u }; /* A=0x88, R=0xFF, G=0, B=0 */
+        WORD px1555[4] = { 0x03E0u, 0x83E0u, 0x03E0u, 0x83E0u }; /* left A=0, right A=255 Green */
+        init_demo_surface(&tex4444, 2u, 2u, 4, 16u, DDPF_RGB | DDPF_ALPHAPIXELS,
+                          0x0F00u, 0x00F0u, 0x000Fu, 0xF000u, px4444);
+        init_demo_surface(&tex1555, 2u, 2u, 4, 16u, DDPF_RGB | DDPF_ALPHAPIXELS,
+                          0x7C00u, 0x03E0u, 0x001Fu, 0x8000u, px1555);
+        init_tl_vertex_uv(&q[0], 10.0f, 50.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f);
+        init_tl_vertex_uv(&q[1], 10.0f, 10.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+        init_tl_vertex_uv(&q[2], 50.0f, 50.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f);
+        init_tl_vertex_uv(&q[3], 50.0f, 10.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f);
+        if (IDirect3DDevice7_Clear(dev, 0u, NULL, D3DCLEAR_TARGET, 0xFF0000FFu, 1.0f, 0u) != D3D_OK ||
+            IDirect3DDevice7_SetTexture(dev, 0u, &tex4444.iface) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_COLOROP, D3DTOP_SELECTARG1) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ALPHABLENDENABLE, TRUE) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_SRCBLEND, D3DBLEND_BOTHSRCALPHA) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 30u, 30u, &p) != D3D_OK ||
+            chan_r(p) < 130 || chan_r(p) > 142 || chan_b(p) < 113 || chan_b(p) > 125) {
+            return 0;
+        }
+        /* A1R5G5B5 alpha cutout + TFACTOR tinting + DESTCOLOR/ZERO multiply. */
+        if (IDirect3DDevice7_Clear(dev, 0u, NULL, D3DCLEAR_TARGET, 0xFF808080u, 1.0f, 0u) != D3D_OK ||
+            IDirect3DDevice7_SetTexture(dev, 0u, &tex1555.iface) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ALPHABLENDENABLE, FALSE) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ALPHATESTENABLE, TRUE) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ALPHAFUNC, D3DCMP_GREATER) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ALPHAREF, 128u) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_TEXTUREFACTOR, 0xFF808080u) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_COLOROP, D3DTOP_MODULATE) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_COLORARG2, D3DTA_TFACTOR) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 20u, 30u, &p) != D3D_OK || p != 0xFF808080u ||
+            G9D3DReadPixel(dev, 40u, 30u, &p) != D3D_OK ||
+            chan_r(p) > 2 || chan_g(p) < 126 || chan_g(p) > 130 || chan_b(p) > 2) {
+            return 0;
+        }
+        /* Restore states & release 16-bit textures. */
+        if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ALPHATESTENABLE, FALSE) != D3D_OK ||
+            IDirect3DDevice7_SetTextureStageState(dev, 0u, D3DTSS_COLORARG2, D3DTA_CURRENT) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_TEXTUREFACTOR, 0xFFFFFFFFu) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_SRCBLEND, D3DBLEND_SRCALPHA) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_DESTBLEND, D3DBLEND_INVSRCALPHA) != D3D_OK ||
+            IDirect3DDevice7_SetTexture(dev, 0u, NULL) != D3D_OK ||
+            tex4444.refcount != 1 || tex1555.refcount != 1) {
+            return 0;
+        }
+    }
+
+    /* 6. Vertex fog (EXP + RANGEFOG), user clip plane, ComputeSphereVisibility, StateBlocks. */
+    {
+        DWORD sb_all = 0u, sb_rec = 0u;
+        float clip_plane[4] = { 1.0f, 0.0f, 0.0f, 0.0f }; /* Keep x >= 0 */
+        D3DVECTOR sph_c[2];
+        float sph_r[2] = { 0.25f, 0.25f };
+        DWORD sph_vis[2] = { 0u, 0u };
+        union { float f; DWORD u; } dens;
+        struct { float x, y, z; DWORD color; } v[4];
+        WORD idx[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+        DWORD val = 0u;
+
+        if (IDirect3DDevice7_CreateStateBlock(dev, D3DSBT_ALL, &sb_all) != D3D_OK || sb_all == 0u) {
+            return 0;
+        }
+        if (IDirect3DDevice7_BeginStateBlock(dev) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_FOGENABLE, TRUE) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_FOGCOLOR, 0x000000FFu) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_FOGVERTEXMODE, D3DFOG_EXP) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_RANGEFOGENABLE, TRUE) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_LIGHTING, FALSE) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_CULLMODE, D3DCULL_NONE) != D3D_OK ||
+            IDirect3DDevice7_SetClipPlane(dev, 0u, clip_plane) != D3D_OK ||
+            IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_CLIPPLANEENABLE, 1u) != D3D_OK) {
+            return 0;
+        }
+        /* Recording must not mutate live FOGENABLE yet. */
+        if (IDirect3DDevice7_GetRenderState(dev, D3DRENDERSTATE_FOGENABLE, &val) != D3D_OK || val != 0u ||
+            IDirect3DDevice7_EndStateBlock(dev, &sb_rec) != D3D_OK || sb_rec == 0u ||
+            IDirect3DDevice7_ApplyStateBlock(dev, sb_rec) != D3D_OK ||
+            IDirect3DDevice7_GetRenderState(dev, D3DRENDERSTATE_FOGENABLE, &val) != D3D_OK || val != 1u) {
+            return 0;
+        }
+        dens.f = 1.0f;
+        if (IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_FOGDENSITY, dens.u) != D3D_OK) {
+            return 0;
+        }
+        /* Quad [-1..1]x[-1..1] at z=0.5 (Red): clip plane x>=0 removes left half;
+         * right half has EXP range fog blending toward Blue. */
+        v[0].x = -1.0f; v[0].y =  1.0f; v[0].z = 0.5f; v[0].color = 0xFFFF0000u;
+        v[1].x =  1.0f; v[1].y =  1.0f; v[1].z = 0.5f; v[1].color = 0xFFFF0000u;
+        v[2].x =  1.0f; v[2].y = -1.0f; v[2].z = 0.5f; v[2].color = 0xFFFF0000u;
+        v[3].x = -1.0f; v[3].y = -1.0f; v[3].z = 0.5f; v[3].color = 0xFFFF0000u;
+        if (IDirect3DDevice7_Clear(dev, 0u, NULL, D3DCLEAR_TARGET, 0xFF102030u, 1.0f, 0u) != D3D_OK ||
+            IDirect3DDevice7_BeginScene(dev) != D3D_OK ||
+            IDirect3DDevice7_DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST,
+                                                  D3DFVF_XYZ | D3DFVF_DIFFUSE,
+                                                  v, 4u, idx, 6u, 0u) != D3D_OK ||
+            IDirect3DDevice7_EndScene(dev) != D3D_OK ||
+            G9D3DReadPixel(dev, 80u, 120u, &p) != D3D_OK || p != 0xFF102030u ||
+            G9D3DReadPixel(dev, 240u, 120u, &p) != D3D_OK ||
+            chan_r(p) < 60 || chan_r(p) > 150 || chan_b(p) < 100 || chan_b(p) > 195) {
+            return 0;
+        }
+
+        /* ComputeSphereVisibility checks inside vs clipped by user clip plane 0. */
+        sph_c[0].x =  0.5f; sph_c[0].y = 0.0f; sph_c[0].z = 0.5f;
+        sph_c[1].x = -0.5f; sph_c[1].y = 0.0f; sph_c[1].z = 0.5f;
+        if (IDirect3DDevice7_ComputeSphereVisibility(dev, sph_c, sph_r, 2u, 0u, sph_vis) != D3D_OK ||
+            sph_vis[0] != 0u ||
+            (sph_vis[1] & (D3DSTATUS_CLIPUNIONGEN0 | D3DSTATUS_CLIPINTERSECTIONGEN0)) !=
+                (D3DSTATUS_CLIPUNIONGEN0 | D3DSTATUS_CLIPINTERSECTIONGEN0)) {
+            return 0;
+        }
+
+        if (IDirect3DDevice7_ApplyStateBlock(dev, sb_all) != D3D_OK ||
+            IDirect3DDevice7_GetRenderState(dev, D3DRENDERSTATE_FOGENABLE, &val) != D3D_OK || val != 0u ||
+            IDirect3DDevice7_DeleteStateBlock(dev, sb_rec) != D3D_OK ||
+            IDirect3DDevice7_DeleteStateBlock(dev, sb_all) != D3D_OK) {
+            return 0;
+        }
     }
     return 1;
 }
