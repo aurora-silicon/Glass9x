@@ -1,0 +1,66 @@
+--- a/content.js
++++ b/content.js
+@@ -41,3 +41,63 @@
+     };
+   }
+ })(window.Sizzle.noConflict());
++// Optional compatibility for modules that export values through getters.
++// Legacy accessors cannot enforce all ES5 property descriptor attributes.
++(function () {
++  var proto = Object.prototype;
++  if (!Object.keys) {
++    Object.keys = function (value) {
++      if (value == null) throw new TypeError("Missing object");
++      var result = [], obj = Object(value);
++      for (var name in obj)
++        if (proto.hasOwnProperty.call(obj, name)) result.push(name);
++      return result;
++    };
++  }
++  if (!Object.defineProperty && proto.__defineGetter__ && proto.__defineSetter__) {
++    Object.defineProperty = function (obj, key, descriptor) {
++      if (obj !== Object(obj) || descriptor !== Object(descriptor))
++        throw new TypeError("Invalid object or descriptor");
++      var get = descriptor.get, set = descriptor.set;
++      var accessor = "get" in descriptor || "set" in descriptor;
++      if ((get !== undefined && typeof get !== "function") ||
++          (set !== undefined && typeof set !== "function") ||
++          (accessor && ("value" in descriptor || "writable" in descriptor)))
++        throw new TypeError("Invalid descriptor");
++      key = String(key);
++      if (key === "__proto__") throw new TypeError("Unsupported key");
++      if (accessor) {
++        if (get) proto.__defineGetter__.call(obj, key, get);
++        if (set) proto.__defineSetter__.call(obj, key, set);
++      } else if ("value" in descriptor) {
++        obj[key] = descriptor.value;
++      }
++      return obj;
++    };
++  }
++}());
++// The bundled classList uses its own array instance for the shared prototype.
++// Add replace there, without modifying Array.prototype or inventing a constructor.
++(function () {
++  var list = document.createElement("div").classList;
++  var proto = list && list.__proto__;
++  if (!proto || proto === Array.prototype || proto === Object.prototype ||
++      typeof proto.add !== "function" || proto.replace) return;
++  proto.replace = function (oldToken, newToken) {
++    oldToken = String(oldToken);
++    newToken = String(newToken);
++    if (!oldToken || !newToken || /\s/.test(oldToken + newToken))
++      throw new TypeError("Invalid token");
++    var old = this.indexOf(oldToken);
++    if (old < 0) return false;
++    if (oldToken === newToken) return true;
++    var other = this.indexOf(newToken);
++    if (other < 0) this[old] = newToken;
++    else {
++      this[Math.min(old, other)] = newToken;
++      this.splice(Math.max(old, other), 1);
++    }
++    this._updateClassName();
++    return true;
++  };
++}());

@@ -1,0 +1,56 @@
+<html><head><title>Glass9x | M3 Max</title>
+<script>
+var early = typeof document.querySelector == "function";
+</script>
+<style>
+body{font:13px Arial;color:black;background:white;margin:14px}h1{font-size:19px;color:navy}
+p{margin:3px 0}b{color:navy}strong{color:maroon}
+</style></head>
+<body><h1>Glass9x on Windows 95</h1>
+<p><a href="https://example.org/">Check Internet access</a> &nbsp;
+<a href="https://lite.duckduckgo.com/lite/">Search</a> &nbsp;
+<a href="https://en.wikipedia.org/">Wikipedia</a> &nbsp;
+<a href="https://www.mozilla.org/">Mozilla</a></p>
+<p>For public pages only. Do not enter passwords or personal information.</p>
+<div id="results"><span class="example">Local browser checks</span></div>
+<script>
+var out = document.getElementById("results");
+var healthy = true;
+function check(name, run, optional) {
+  var pass = false;
+  try { pass = !!run(); } catch (e) { name += " (" + e.name + ")"; }
+  if (!optional && !pass) healthy = false;
+  var p = document.createElement("p");
+  p.innerHTML = pass ? "<b>Pass</b>" : "<strong>Missing</strong>";
+  p.appendChild(document.createTextNode("   " + name));
+  out.appendChild(p);
+}
+check("Available before first page script", function(){return early;});
+check("JSON round trip", function(){return JSON.parse(JSON.stringify({a:[3]})).a[0]===3;});
+check("Scoped CSS selectors", function(){return document.querySelector("#results .example")===out.firstChild &&
+  out.querySelector("span.example")===out.firstChild && !out.querySelector("h1");});
+check("Matching and closest ancestor", function(){return out.firstChild.closest("#results")===out;});
+check("classList add, toggle and remove", function(){
+  out.classList.add("a"); out.classList.toggle("b"); out.classList.remove("a");
+  return out.classList.contains("b") && !out.classList.contains("a");
+});
+check("Iterate matches", function(){
+  var i=0; document.querySelectorAll("#results span").forEach(function(){i++;}); return i===1;
+});
+check("Fetch API with request headers", function(){
+  return typeof window.fetch==="function" && new Headers({"X-Test":"ok"}).get("x-test")==="ok";
+});
+check("Promise callback scheduled", function(){
+  Promise.resolve(10).then(function(n){
+    check("Promise resolved", function(){return n===10;});
+    if (healthy) {
+      // Allow the local launcher to close the first-run prompt first.
+      window.setTimeout(function(){document.title="Glass9x | Ready";}, 5000);
+    }
+  });
+  return true;
+});
+check("Arrow syntax", function(){return new Function("return (x=>x+1)(1)===2")();}, true);
+check("Optional chaining", function(){return new Function("return ({x:2})?.x===2")();}, true);
+check("Async syntax", function(){return new Function("async function f(){} return true")();}, true);
+</script></body></html>

@@ -57,3 +57,7 @@ Compare the result to the [sample enumeration](docs/auroracsm-bus00.txt). An Aur
 Qualify the remaining firmware dependencies, power management, display mode switches, USB, audio, networking, restart and Windows 98 SE separately. Keep the original disk read-only and the Mac's internal storage inaccessible to the guest.
 
 [GlassXP](https://github.com/aurora-silicon/GlassXP) covers Me and the NT 5 family. [Glass7](https://github.com/aurora-silicon/Glass7) covers Vista and 7.
+
+## Windows 95 OSR2 on J516c
+
+The [768 MiB profile and RetroZilla patch](patches/win95/README.md) include a repeatable memory check and a local browser diagnostic. The [Wi-Fi picker](drivers/wifi/README.md) uses the built-in radio through the [optional firmware bridge](patches/win95/radio/README.md). The [optional Keychain profile](tools/autojoin/README.md) can join a WPA2 network before Windows requests an address. These experiments require a private, disposable guest image. See the [J516c boot and input replay results](docs/j516c-win95-768.md) for the thermal timer fix and the limits of testing.
