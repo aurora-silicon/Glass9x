@@ -1,0 +1,23 @@
+LIBRARY OLEAUT32.DLL
+EXPORTS
+  SysAllocString
+  SysAllocStringLen
+  SysFreeString
+  SysStringLen
+  VariantInit
+  VariantClear
+  VariantCopy
+  VariantChangeType
+  SafeArrayGetDim
+  SafeArrayGetUBound
+  SafeArrayGetLBound
+  SafeArrayAccessData
+  SafeArrayUnaccessData
+  SafeArrayGetElement
+  SafeArrayDestroyData
+  SysStringByteLen
+  SysAllocStringByteLen
+  GetErrorInfo
+  SetErrorInfo
+  CreateErrorInfo
+  SafeArrayCreateVector
