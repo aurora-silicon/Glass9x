@@ -85,6 +85,11 @@ static void G9Put(CSM_MACHINE *m, unsigned port, unsigned val)
     }
     if (!s->width) return;
     switch (val) {
+#ifdef G9_REP_STREAM
+    case G9_QUERY_STREAM:
+        if (!n && m->NumVcpus == 1u) s->status = G9_STREAM_V1;
+        return;
+#endif
     case G9_CLEAR:
         if (n != 1) return;
         G9_CPU_WRITE(G9_CLEAR);

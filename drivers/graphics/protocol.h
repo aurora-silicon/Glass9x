@@ -19,6 +19,8 @@
 #define G9_BIND 10u
 #define G9_RECT 11u
 #define G9_DRAW_FX 12u
+#define G9_QUERY_STREAM 13u
+#define G9_STREAM_V1 0x31533947u /* G9S1: restartable dword strings */
 #define G9_ADAPTER (G9_BASE + 12u)
 #define G9_TIMING (G9_BASE + 16u)
 #define G9_T6031 0x47396031u

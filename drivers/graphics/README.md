@@ -55,6 +55,11 @@ accepts no guest addresses or shader binaries. A Win32 mutex serializes the
 single surface, and calls belong to its creating thread. The firmware validates
 each packet independently. Use only with the single-vCPU test configuration.
 
+The desktop builder installs [restartable string I/O](performance.md#bulk-transfers-on-the-one-vcpu-desktop)
+for window readback and uploads. The stand-alone overlay below retains scalar
+transfers unless given `--stream-cpu "$CSM/AuroraCsmCpu.c"` from the same
+source tree. The client renegotiates on every new surface.
+
 ## Build and run the lab
 
 Use a private, disposable guest with the [staged radio and power

@@ -59,6 +59,12 @@ Keep the two boot modes separate.
   boot join. The build still links the wireless library. Use a guest
   without the picker, supply no Keychain data and restrict uploads to
   a new private checkpoint inbox. Screen uploads start disabled.
+* **Offline games** add `--offline-pcnet` to `--offline` on a disposable
+  disk that already has the PCnet TCP/IP binding installed. The firmware
+  uses Mu's in-memory DHCP test service with no boot file, no PXE boot and
+  no external interface. Local sockets can open before the game starts.
+  Leave the Keychain, radio, checkpoint inbox and all uploads disabled.
+  This option does not change the normal recovery or Wi-Fi builds.
 * **Network testing** omits `--offline` and uses the [boot join
   service](../../tools/autojoin/README.md) and the matching
   `wireless/j516wifi.bin`. Disable the inbox and all uploads. Never use

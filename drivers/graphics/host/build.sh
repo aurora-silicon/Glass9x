@@ -14,7 +14,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 target=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-python3 -B "$here/../overlay.py" "${overlay[@]}" "$1" "$scratch/src"
+python3 -B "$here/../overlay.py" "${overlay[@]}" --stream-cpu "$1/AuroraCsmCpu.c" "$1" "$scratch/src"
 (cd "$here" && xxd -i triangle.cl > "$scratch/g9_kernel.h")
 cd "$scratch/src"
 clang -DAURORA_CSM_ENABLE_PCNET -O2 -DAURORA_CSM_HOST=1 -pthread -I. -I"$scratch" \

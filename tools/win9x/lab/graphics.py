@@ -680,6 +680,18 @@ INPUT_POLL = re.compile(
 )
 
 
+# COM1 can also be interrupted by a complete power sample or a checked
+# desktop frame. Rejoin only known client lines and retain the whole
+# diagnostic in order for the GPU verifier. Never change the raw log hash.
+INTERRUPTED_CLIENT = re.compile(
+    rb"^(?P<prefix>\[(?:GLGAME|DXGAME|G9PIPE|G9GFX|G9GL|G9D3D|G9DD|GLTEST|DXTEST|G9DDFS)\] [^\[\r\n]{0,160})"
+    rb"(?P<diagnostic>\[CSM-POWER\] seq=\d+ mask=[0-9A-Fa-f]+ pct=\d+ ac=\d+ chg=\d+ "
+    rb"fan=\d+ hot=\d+ pack=\d+ rpm=\d+,\d+ max=\d+,\d+ guard=\d+"
+    rb"|\[G9AGX\] desktop-checked [0-9A-Fa-f]+ [0-9A-Fa-f]+ [0-9A-Fa-f]+)"
+    rb"\r?\n(?=[^\[\r\n])", re.MULTILINE
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -757,6 +769,7 @@ def main():
         data = path.read_bytes()
         inputs.append(hashlib.sha256(data).hexdigest())
         data = INPUT_POLL.sub(b"", data)
+        data = INTERRUPTED_CLIENT.sub(rb"\g<diagnostic>\n\g<prefix>", data)
         captures.append(data)
         events.extend(MARKER.findall(data))
         if b"[G9AGX]" in data:

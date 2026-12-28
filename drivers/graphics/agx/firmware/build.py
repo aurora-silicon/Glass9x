@@ -127,11 +127,13 @@ def main():
             objs.append(obj)
         subprocess.run([llvm, "/out:" + str(work / "gpu.lib"), *objs, lib], check=True)
         (work / "gpu.lib").rename(out / "gpu.lib")
+        inputs = sources if args.probe else [*sources, AGX / "firmware/readback.h",
+                                             AGX.parent / "protocol.h"]
         evidence = dict(
             probe=args.probe,
             glass_commit=manifest["upstream"]["git_head"],
             engine=digest(lib),
-            source={s.name: digest(s) for s in sources},
+            source={s.name: digest(s) for s in inputs},
             kernel=None if args.probe else digest(shader),
             usc_base=None if args.probe else digest(args.shader / "usc.page"),
             loader=None if args.probe else digest(args.shader / "loader.bin"),

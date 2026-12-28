@@ -9,6 +9,7 @@
 #include "g9_submit.h"
 #include "g9_dispatch.h"
 #include "../../protocol.h"
+#include "readback.h"
 #endif
 
 extern void g9_hw_log(const char *, uint64_t, uint64_t, uint64_t);
@@ -350,10 +351,12 @@ unsigned g9_hw_adapter(void)
  * both before opening the queue so a later guest restart can reuse them. */
 /* Depth, upload, bound texture and a 1280 x 800 front buffer. */
 /* The BSP submits one job at a time. The last completed destination and
- * read-only texels remain mapped until the next submission. CPU readback
- * remains unconditional, even when the next upload can be skipped. */
+ * read-only texels remain mapped until the next submission. Comparison and
+ * desktop paths always read back the full surface. GPU-only draws copy
+ * conservative spans after retirement. Comparison also checks those spans. */
 static struct {
-    unsigned color, depth, texture, width, height;
+    unsigned color, depth, texture, width, height, texture_words;
+    const unsigned *color_ptr, *depth_ptr, *texture_ptr;
     uint64_t target_bytes_saved, texture_bytes_saved;
 } resident;
 
@@ -362,6 +365,8 @@ extern void g9_hw_reuse(unsigned, uint64_t, uint64_t);
 static void invalidate_all(void)
 {
     resident.color = resident.depth = resident.texture = 0;
+    resident.texture_words = 0;
+    resident.color_ptr = resident.depth_ptr = resident.texture_ptr = NULL;
 }
 
 void g9_hw_cpu_write(unsigned command)
@@ -441,9 +446,12 @@ static int render(const unsigned *v, unsigned w, unsigned h, unsigned *pixels,
         memcpy(PTR(packet)+G9_WORDS*4+64, image, 0x40000);
     } else {
         if (resident.width != w || resident.height != h) invalidate_all();
+        if (resident.color_ptr != pixels) resident.color = 0;
+        if (resident.depth_ptr != depth) resident.depth = 0;
         if (words) {
             /* COPY_RECT uses transient upload data, never the bound texture. */
-            if (flags == G9_COPY_RECT) resident.texture = 0;
+            if (flags == G9_COPY_RECT || resident.texture_ptr != image ||
+                resident.texture_words != words) resident.texture = 0;
             if (!resident.texture) memcpy(PTR(packet)+G9_WORDS*4, image, words*4);
             else resident.texture_bytes_saved += words*4;
         }
@@ -493,23 +501,47 @@ static int render(const unsigned *v, unsigned w, unsigned h, unsigned *pixels,
             }
             changed += pixel!=pixels[i];
         }
+        /* Compare the optimized copy as well as every hardware word. A
+         * missing span must fail here, before a subsequent clear can hide it.
+         * Keep the normal full readback for the comparison profile below. */
+        if (!palette) {
+            g9_readback_gpu_only(v,w,h,PTR(dst),pixels,depth);
+            if (memcmp(pixels,expected,n*4) ||
+                ((flags & 4u) && memcmp(depth,expected_z,n*4))) {
+                g9_hw_log("mismatch",tag,n,0);
+                goto fail;
+            }
+        }
         if (trace) g9_hw_log("matched",draw,n,changed);
     }
     if (!palette) {
         resident.width = w;
         resident.height = h;
         resident.color = 1;
-        if (flags & 6u) resident.depth = 1;
-        if (flags & 1u) resident.texture = 1;
+        resident.color_ptr = pixels;
+        if (flags & 6u) {
+            resident.depth = 1;
+            resident.depth_ptr = depth;
+        }
+        if (flags & 1u) {
+            resident.texture = 1;
+            resident.texture_ptr = image;
+            resident.texture_words = words;
+        }
         if (trace && !(draw % 64))
             g9_hw_reuse(draw,resident.target_bytes_saved,resident.texture_bytes_saved);
     }
     if (palette && (++desktop_frames<=4 || !(desktop_frames%128)))
         g9_hw_log(expected ? "desktop-checked" : "desktop",desktop_frames,tag,elapsed);
-    memcpy(pixels,PTR(dst),n*sizeof(*pixels));
-    if (flags & 4u) memcpy(depth,PTR(dst)+n*4,n*4);
+    if (expected || palette) {
+        memcpy(pixels,PTR(dst),n*sizeof(*pixels));
+        if (flags & 4u) memcpy(depth,PTR(dst)+n*4,n*4);
+    } else {
+        g9_readback_gpu_only(v,w,h,PTR(dst),pixels,depth);
+    }
     return 1;
 fail:
+    invalidate_all();
     g9_hw_stop();
     return 0;
 }

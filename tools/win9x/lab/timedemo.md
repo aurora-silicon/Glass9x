@@ -4,7 +4,7 @@
 test launcher staged as `C:\G9X\SMCTEST.EXE` on disposable Windows 95 OSR2,
 Windows 98 SE and Windows Me guests for J516c graphics verification.
 
-It launches a locally supplied `C:\Q\GLQUAKE.EXE` (`demo1` timedemo in a
+The default profile launches a locally supplied `C:\Q\GLQUAKE.EXE` (`demo1` timedemo in a
 `320x240` window with `-condebug`), parses `C:\Q\ID1\QCONSOLE.LOG` or
 `C:\Q\QCONSOLE.LOG` for authentic measured results, shuts down GLQuake cleanly
 even when the game does not exit on its own, recovers display state on timeout
@@ -17,7 +17,7 @@ No game executables, WAD/PAK files, or generated PE binaries are kept in Git.
 
 | Guest OS | Build | Compilation | Host parser check | Physical J516c boot |
 | --- | --- | --- | --- | --- |
-| Windows 95 OSR2 | 4.00.1111 | Host-built (`i686-w64-mingw32-gcc`) | Exercised | GLQuake launch and AGX activity on an earlier build |
+| Windows 95 OSR2 | 4.00.1111 | Host-built (`i686-w64-mingw32-gcc`) | Exercised | GLQuake launch on an earlier build. UT Entry and Quake II demo1 each reached at least 32 window presentations. See [the hardware results](../../../docs/j516c-desktop.md#quake-ii-startup-and-game-performance). |
 | Windows 98 SE | 4.10.2222 | Host-built (`i686-w64-mingw32-gcc`) | Exercised | Untested |
 | Windows Me | 4.90.3000 | Host-built (`i686-w64-mingw32-gcc`) | Exercised | Untested |
 
@@ -190,7 +190,7 @@ data, no host identifiers, and no fabricated numbers):
 [TD] log=<id1|root|none> bytes=<0..4194304>
 [TD] result frames=<1..9999999> sec=<pos_dec> [fps=<pos_dec>]
 [TD] status=pass
-[TD] status=fail reason=<os|shell|no_exe|no_pak|no_gl|stale_log|chdir|spawn|timeout|dialog|no_log|empty_log|no_result>
+[TD] status=fail reason=<os|shell|no_exe|no_pak|no_module|no_gl|udp|stale_log|chdir|spawn|timeout|dialog|no_log|empty_log|no_result>
 ```
 
 ### Exit codes
@@ -206,6 +206,7 @@ data, no host identifiers, and no fabricated numbers):
 | `14` | Pre-existing `QCONSOLE.LOG` could not be deleted (`reason=stale_log`) |
 | `15` | `SetCurrentDirectoryA("C:\Q")` failed (`reason=chdir`) |
 | `16` | `CreateProcessA` failed (`launch_err=<GetLastError>`, `reason=spawn`) |
+| `17` | Quake II could not create and close a local UDP socket (`reason=udp`) |
 | `20` | Timedemo timed out; process stopped and desktop restored (`reason=timeout`) |
 | `21` | Persistent child modal error dialog detected (`reason=dialog`) |
 | `22` | Process exited without creating `QCONSOLE.LOG` (`reason=no_log`) |
@@ -241,7 +242,16 @@ data, no host identifiers, and no fabricated numbers):
 
 ## Quake II test release
 
-Build the same source with `-DG9_Q2TEST` to run a windowed, silent
+For an offline J516c run use [the desktop overlay](../../../patches/win9x/README.md)
+with `--offline --offline-pcnet`. Keep a TCP/IP binding to the lab PCnet
+adapter in the scratch guest. Mu supplies an in-memory DHCP lease so Windows
+95 can start without a DHCP warning. It never forwards game traffic.
+The test release opens UDP even during local playback. Removing the adapter
+can leave it in a modal `UDP_OpenSocket: socket:` error before a draw. The
+launcher now checks local socket creation before starting the game. A failure
+leaves the desktop up and records `reason=udp` without logging any address.
+
+The `-DG9_Q2TEST` profile uses `+set s_initsound 0` and `+set nocdaudio 1` for silent, windowed
 `demo1.dm2` playback on a disposable disk. Use locally supplied
 `Q2TEST.EXE`, `REF_GL.DLL`, `GAMEX86.DLL` in `C:\Q` and
 `BASEQ2\PAK0.PAK` below it. Use the system Glass9x OpenGL library.
@@ -258,8 +268,8 @@ the bundled game configuration. Set both GameRenderDevice and
 WindowedRenderDevice to `OpenGLDrv.OpenGLRenderDevice`, set UseSound to
 False and select a 640 × 480 window with 32-bit color. Keep OpenGLDrv.dll
 and UnrealTournament.exe together. Use the disposable system-directory
-graphics profile. The launcher opens `Entry.unr` with the log window,
-sound and joystick input disabled and a dedicated `UT_GL.LOG`. The entry
+graphics profile. The launcher opens `Entry.unr` with a visible log window and
+a dedicated `UT_GL.LOG`. Sound and joystick input are disabled. The entry
 map opens the menu. This probe does not benchmark a match. The map, game
 and user configuration must remain outside the repository.
 
@@ -334,7 +344,7 @@ Keep the normal package and its five DLLs unchanged.
 
 ```sh
 make win9x-game-lab
-# Use only drivers/graphics/build/game-lab/G9XGPU.DLL for this diagnostic.
+# Use drivers/graphics/build/game-lab/G9XGPU.DLL in the scratch guest.
 ```
 
 On this build only, a completed windowed DIB presentation from a WGL swap
@@ -347,3 +357,24 @@ missing, repeated or out-of-order samples as inconclusive. The counts
 include startup screens and menus. They measure DIB submissions. They cannot establish
 panel refresh, gameplay FPS or a finished timedemo. Use the game result
 line for a score. Never install the diagnostic DLL on a permanent system.
+
+### Measuring host-observed intervals
+
+Start the recorder before a new capture exists. Use the same game, map,
+display mode, logging and build settings for both runs. On the cable host,
+use a private directory and keep the serial log local.
+
+```sh
+umask 077
+python3 -B tools/win9x/lab/presents.py "$SERIAL" "$PRIVATE/swaps.json" --record 600
+# After clean shutdown, verify the samples against the completed log.
+python3 -B tools/win9x/lab/presents.py "$SERIAL" "$PRIVATE/swaps.json" >"$PRIVATE/intervals.json"
+```
+
+The verifier requires one launch, 16 contiguous swap records and increasing
+host timestamps. It matches the counts and guest ticks against the serial
+log, drops the first two startup submissions and reports the median of the
+13 intervals between swaps 3 and 16. The recorder polls every 50 ms. If
+several records arrive together the timing is inconclusive. Pair this
+report with [the hardware verifier](endurance.md) for GPU and shutdown
+evidence. A swap marker alone cannot confirm hardware execution.
