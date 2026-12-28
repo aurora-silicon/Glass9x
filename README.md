@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/aurora-silicon/Glass/unified-windows/docs/assets/glass-logo.png" alt="Glass9x — Aurora Silicon Windows 9x Logo" width="112" />
+<img src="docs/assets/glass9x-logo.png" alt="Glass9x pixel-art flag in Aurora colors" width="112" />
 
 # Glass9x
 
