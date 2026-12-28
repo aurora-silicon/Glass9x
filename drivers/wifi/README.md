@@ -1,6 +1,8 @@
-# Choosing a Wi-Fi network on Windows 95
+# Choosing a Wi-Fi network on Windows 9x
 
 This experimental Win32 program lets the user select a network on the J516c. It needs a matching AuroraCsm firmware build that controls the laptop's Broadcom radio. The firmware sends Ethernet frames to the Windows 95 AMD PCnet driver. Windows needs Microsoft TCP/IP bound to that adapter. Installing the picker alone cannot bring up a radio.
+
+Windows 98 and Me use the same picker. The English 98 SE media supplies PCNTN4M.SYS and the Me media supplies PCNTN5M.SYS. Use the matching media with the [shared package](../../tools/win9x/README.md). The [test record](../../docs/j516c-win9x.md) distinguishes the simulated scan, the guest network stack and the physical radio.
 
 ## Build and run
 

@@ -18,7 +18,7 @@ LDFLAGS := -nostdlib -s \
            -Wl,--no-insert-timestamp \
            -Wl,-e,_WinMainCRTStartup
 
-LIBS    := -lkernel32 -luser32 -lgdi32
+LIBS    := -lkernel32 -luser32 -lgdi32 -ladvapi32
 
 .PHONY: all verify clean
 
@@ -29,7 +29,22 @@ $(OUT): g9xinpt.c Makefile
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LIBS)
 
 verify: $(OUT)
-	@$(OBJDUMP) -p $(OUT) | grep -E '(file format|Subsystem|OSVersion|DLL Name:)'
+	@$(OBJDUMP) -p "$(OUT)" | grep -E '(file format|BaseOfData|Subsystem|OSystemVersion|DLL Name:)'
+	@set -e; \
+	hdr="$$($(OBJDUMP) -p "$(OUT)")"; \
+	echo "$$hdr" | grep -q 'file format pei-i386'; \
+	echo "$$hdr" | grep -Eq 'BaseOfData[[:space:]]+0*[1-9a-fA-F]'; \
+	echo "$$hdr" | grep -Eq 'MajorOSystemVersion[[:space:]]+4$$'; \
+	echo "$$hdr" | grep -Eq 'MinorOSystemVersion[[:space:]]+0$$'; \
+	echo "$$hdr" | grep -Eq 'MajorSubsystemVersion[[:space:]]+4$$'; \
+	echo "$$hdr" | grep -Eq 'MinorSubsystemVersion[[:space:]]+0$$'; \
+	echo "$$hdr" | grep -q 'Windows GUI'; \
+	dlls="$$(echo "$$hdr" | awk '/DLL Name:/{print $$3}' | sort)"; \
+	test "$$dlls" = "$$(printf 'ADVAPI32.dll\nGDI32.dll\nKERNEL32.dll\nUSER32.dll')" || { echo "Unexpected DLLs: $$dlls"; exit 1; }; \
+	if $(OBJDUMP) -d "$(OUT)" | grep -Eiq '\b(cmov[a-z]+|rdtsc|cpuid|fcomi[a-z]*|fucomi[a-z]*|ud2|emms|sysenter|syscall|movd|movq|pxor|xmm[0-7]|mm[0-7])\b'; then \
+		echo "ERROR: Non-i486 instruction found in $(OUT)"; exit 1; \
+	fi; \
+	echo "Verified $(OUT) (Win95/98/Me i486 PE32, no CRT)"
 
 clean:
 	rm -f "$(OUT)"

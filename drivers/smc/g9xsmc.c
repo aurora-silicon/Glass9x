@@ -1,10 +1,25 @@
 /*
- * Glass9x Win95 SMC Telemetry Viewer (G9XSMC.EXE)
+ * Glass9x Win9x SMC Telemetry Viewer (G9XSMC.EXE)
  * Read-only Win32 i486 (PE subsystem 4.0, ANSI, no CRT) display for the
  * AuroraCsm 32-byte SMC block at linear 0x000FD000 (BIOS ROM + 0xD000).
- * No port I/O, no memory writes, no logs, no settings.
+ * Compatible with Windows 95, 98, 98 SE and Me; no port I/O, no writes,
+ * no logs, and no settings.
  */
 #include <windows.h>
+#include <shellapi.h>
+
+#ifndef WM_POWERBROADCAST
+#define WM_POWERBROADCAST        0x0218u
+#endif
+#ifndef PBT_APMRESUMESUSPEND
+#define PBT_APMRESUMESUSPEND     0x0007u
+#endif
+#ifndef PBT_APMPOWERSTATUSCHANGE
+#define PBT_APMPOWERSTATUSCHANGE 0x000Au
+#endif
+#ifndef PBT_APMRESUMEAUTOMATIC
+#define PBT_APMRESUMEAUTOMATIC   0x0012u
+#endif
 
 #define APP_CLASS      "Glass9xSmcMonitor"
 #define APP_TITLE      "Glass9x SMC Monitor"
@@ -255,12 +270,105 @@ static void PaintWindow(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
+#define WM_BATTERY (WM_APP + 17)
+static NOTIFYICONDATAA tray;
+static UINT taskbar_created;
+static int tray_present;
+static DWORD last_state;
+
+/* Monochrome battery with a transparent surround, including on 16-color VGA. */
+static HICON BatteryIcon(unsigned int pct) {
+    BYTE mask[32], pixels[32];
+    unsigned int y, fill = (pct * 10u + 50u) / 100u;
+    for (y = 0; y < 16u; y++) {
+        WORD body = (y >= 3u && y <= 12u) ? 0xfffcu : 0u;
+        WORD white = 0u;
+        if (y >= 6u && y <= 9u) body |= 3u;
+        if (y >= 4u && y <= 11u) white = 0x7ff8u;
+        if (y >= 5u && y <= 10u && fill != 0u)
+            white &= (WORD)~(((1u << fill) - 1u) << (14u - fill));
+        mask[2u*y] = (BYTE)~(body >> 8);
+        mask[2u*y+1u] = (BYTE)~body;
+        pixels[2u*y] = (BYTE)(white >> 8);
+        pixels[2u*y+1u] = (BYTE)white;
+    }
+    return CreateIcon(GetModuleHandleA(NULL), 16, 16, 1, 1, mask, pixels);
+}
+
+static void RemoveBattery(void) {
+    if (tray_present) Shell_NotifyIconA(NIM_DELETE, &tray);
+    tray_present = 0;
+    if (tray.hIcon) DestroyIcon(tray.hIcon);
+    tray.hIcon = NULL;
+}
+
+static void UpdateBattery(HWND hwnd) {
+    SYSTEM_POWER_STATUS status;
+    DWORD state;
+    StrBuf sb;
+    HICON icon;
+    if (g_s.status != ST_OK || g_s.stale || !(g_s.ok_mask & B_BATT) ||
+        !FindWindowA("Shell_TrayWnd", NULL) ||
+        (GetSystemPowerStatus(&status) && status.BatteryLifePercent <= 100u &&
+         (status.BatteryFlag == 0xffu || !(status.BatteryFlag & 0x80u)))) {
+        RemoveBattery();
+        return;
+    }
+
+    state = g_s.batt_pct;
+    if ((g_s.ok_mask & B_CHG) && g_s.charging) state |= 0x100u;
+    if (tray_present && state == last_state) return;
+    icon = BatteryIcon(g_s.batt_pct);
+    if (!icon) { RemoveBattery(); return; }
+    if (tray.hIcon) DestroyIcon(tray.hIcon);
+    /* Original notification layout through the 64-byte tooltip. */
+    tray.cbSize = FIELD_OFFSET(NOTIFYICONDATAA, szTip) + 64u;
+    tray.hWnd = hwnd;
+    tray.uID = 1u;
+    tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    tray.uCallbackMessage = WM_BATTERY;
+    tray.hIcon = icon;
+    BufInit(&sb, tray.szTip, 64u);
+    BufStr(&sb, "Battery (SMC) ");
+    BufU32(&sb, g_s.batt_pct);
+    BufCh(&sb, '%');
+    if (state & 0x100u) BufStr(&sb, " charging");
+    if (!Shell_NotifyIconA(tray_present ? NIM_MODIFY : NIM_ADD, &tray)) {
+        RemoveBattery();
+        return;
+    }
+    last_state = state;
+    tray_present = 1;
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CREATE) { PollSmc(); SetTimer(hwnd, TIMER_POLL, POLL_MS, NULL); return 0; }
-    if (msg == WM_TIMER && wp == TIMER_POLL) { PollSmc(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+    if (msg == WM_CREATE) {
+        taskbar_created = RegisterWindowMessageA("TaskbarCreated");
+        PollSmc();
+        UpdateBattery(hwnd);
+        SetTimer(hwnd, TIMER_POLL, POLL_MS, NULL);
+        return 0;
+    }
+    if (taskbar_created && msg == taskbar_created) {
+        tray_present = 0;
+        PollSmc();
+        UpdateBattery(hwnd);
+        return 0;
+    }
+    if (msg == WM_BATTERY && lp == WM_LBUTTONUP) {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == TIMER_POLL) { PollSmc(); UpdateBattery(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+    if (msg == WM_POWERBROADCAST &&
+        (wp == PBT_APMPOWERSTATUSCHANGE || wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMEAUTOMATIC)) {
+        PollSmc(); UpdateBattery(hwnd); InvalidateRect(hwnd, NULL, FALSE);
+    }
     if (msg == WM_PAINT)      { PaintWindow(hwnd); return 0; }
     if (msg == WM_ERASEBKGND) { return 1; }
-    if (msg == WM_DESTROY)    { KillTimer(hwnd, TIMER_POLL); PostQuitMessage(0); return 0; }
+    if (msg == WM_ENDSESSION) { if (wp) DestroyWindow(hwnd); return 0; }
+    if (msg == WM_DESTROY)    { KillTimer(hwnd, TIMER_POLL); RemoveBattery(); PostQuitMessage(0); return 0; }
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 

@@ -97,7 +97,8 @@ def main():
     fd = Path(cfg["mu"]["path"])
     identity = args.profile.parent / "identity-after.log"
     if (cfg["target"] != {"model": "Mac15,9", "chip_id": "0x6031"} or
-            cfg["name"] != "j516c-win95-volatile" or
+            cfg["name"] not in ("j516c-win95-volatile", "j516c-win98-volatile",
+                                "j516c-winme-volatile") or
             "Live target: Mac15,9 0x6031 0x46" not in identity.read_text().splitlines() or
             cfg["xfer"].get("inbox") or
             args.device != os.environ["AURADEVICE"] or

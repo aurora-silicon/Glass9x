@@ -16,6 +16,8 @@ def receipt(run, manifest):
     boot = run / "boot"
     launch = json.loads((boot / "launch.json").read_text())
     cfg = json.loads((boot / "profile.json").read_text())
+    require(cfg.get("name") == "j516c-win95-volatile",
+            "this OSR2 receipt requires the Windows 95 boot profile")
     mf = json.loads(manifest.read_text())
     serial = (boot / "guest-serial.log").read_text(errors="replace")
     device = launch["identity"]

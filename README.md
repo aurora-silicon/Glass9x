@@ -1,8 +1,12 @@
 # Glass9x
 
-Windows 95 and Windows 98 Second Edition driver bring-up for Apple silicon. The first target is the **M3 Max, J516c**.
+Windows 95, Windows 98 (first and second editions) and Windows Me driver bring-up for Apple silicon. The first target is the **M3 Max, J516c**.
 
 [Mu’s AuroraCsm](https://github.com/aurora-silicon/mu/tree/a5c9dcd1a57a61df680bd96b765e914d1770a2ba/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) executes the x86 guest and presents PC devices. The ARM64 firmware owns the physical controller interfaces. Windows runs its original x86 binaries and loads drivers for the devices it can enumerate. A guest PCI ID alone says nothing about the physical Apple controller behind it.
+
+## Shared Win9x drivers
+
+Run `make win9x-package` for the [shared guest package](tools/win9x/README.md). The [verification record](docs/j516c-win9x.md) separates Setup tests from hardware results. Keep the OSR2 seed and one-shot shell in the Windows 95 workflow.
 
 ## Windows 95 baseline
 
@@ -54,9 +58,9 @@ Compare the result to the [sample enumeration](docs/auroracsm-bus00.txt). An Aur
 
 ## Remaining work
 
-Qualify the remaining firmware dependencies, power management, display mode switches, USB, audio, networking, restart and Windows 98 SE separately. Keep the original disk read-only and the Mac's internal storage inaccessible to the guest.
+Qualify the remaining firmware dependencies, power management, display mode switches, USB, audio, networking and restart on each supported edition. Keep the original disk read-only and the Mac's internal storage inaccessible to the guest.
 
-[GlassXP](https://github.com/aurora-silicon/GlassXP) covers Me and the NT 5 family. [Glass7](https://github.com/aurora-silicon/Glass7) covers Vista and 7.
+[GlassXP](https://github.com/aurora-silicon/GlassXP) covers the NT 5 family. [Glass7](https://github.com/aurora-silicon/Glass7) covers Vista and 7.
 
 ## Windows 95 OSR2 on J516c
 

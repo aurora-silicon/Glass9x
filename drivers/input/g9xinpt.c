@@ -1,21 +1,22 @@
 /*
- * Glass9x Win95 PS/2 Input Exercise (G9XINPT.EXE)
+ * Glass9x Win9x PS/2 Input Exercise & Probe (G9XINPT.EXE)
  *
- * Native Win32 x86 (PE subsystem 4.0, ANSI, no CRT) interactive baseline test
- * for Windows 95 keyboard and trackpad/mouse drivers on J516c via AuroraCsm's
- * i8042 PS/2 interface (ports 0x60/0x64, IRQ 1 / IRQ 12).
+ * Native Win32 x86 (PE subsystem 4.0, i486, ANSI, zero CRT) baseline validator
+ * for Windows 95, 98 FE, 98 SE and Me keyboard and trackpad/mouse drivers on
+ * J516c via AuroraCsm's i8042 PS/2 interface (ports 0x60/0x64, IRQ 1 / IRQ 12).
  *
  * Security & privacy invariants:
  * - No global hooks (no SetWindowsHookEx / GetAsyncKeyState polling).
  * - No raw key logging (only VK_TAB and VK_ESCAPE are inspected when focused;
  *   all other key messages are ignored without recording codes or characters).
  * - No coordinate traces or machine/user identifiers in the output artifact.
+ * - Read-only registry/INI inspection only; zero hardware I/O ports accessed.
  */
 
 #include <windows.h>
 
 #define APP_CLASS_NAME     "Glass9xWin95InputExercise"
-#define APP_WINDOW_TITLE   "Glass9x Win95 PS/2 Input Exercise"
+#define APP_WINDOW_TITLE   "Glass9x Win9x PS/2 Input Exercise"
 #define DEFAULT_OUT_PATH   "G9XINPT.TXT"
 
 #define CLIENT_W           460
@@ -35,6 +36,20 @@
 #define EXIT_CODE_ERROR    2u
 
 #define MAX_OUT_PATH       240u
+#define REPORT_CAP         2048u
+
+#ifndef SM_CLEANBOOT
+#define SM_CLEANBOOT       67
+#endif
+#ifndef SM_MOUSEWHEELPRESENT
+#define SM_MOUSEWHEELPRESENT 75
+#endif
+#ifndef WM_MOUSEWHEEL
+#define WM_MOUSEWHEEL      0x020Au
+#endif
+
+#define DN_STARTED         0x00000008u
+#define DN_HAS_PROBLEM     0x00000400u
 
 typedef struct {
     char  *data;
@@ -47,24 +62,31 @@ typedef struct {
     char   out_path[MAX_OUT_PATH];
     DWORD  timeout_sec;
     int    auto_exit;
+    int    probe_only;
     int    show_help;
     int    bad_args;
 } AppConfig;
 
 typedef struct {
     /* Startup OS and driver capability snapshot */
-    DWORD  os_major;
-    DWORD  os_minor;
-    DWORD  os_build;
-    DWORD  os_platform;
-    int    screen_w;
-    int    screen_h;
-    int    kbd_type;
-    int    kbd_subtype;
-    int    kbd_fnkeys;
-    int    mouse_present;
-    int    mouse_buttons;
-    int    mouse_swap;
+    DWORD       os_major;
+    DWORD       os_minor;
+    DWORD       os_build;
+    DWORD       os_platform;
+    const char *os_edition;
+    const char *target_tag;
+    int         is_98_or_me;
+    int         safe_mode;
+
+    int         screen_w;
+    int         screen_h;
+    int         kbd_type;
+    int         kbd_subtype;
+    int         kbd_fnkeys;
+    int         mouse_present;
+    int         mouse_buttons;
+    int         mouse_swap;
+    int         mouse_wheel_present;
 
     /* Sanitized SYSTEM.INI driver binding classification */
     const char *ini_kbd_drv;
@@ -72,42 +94,64 @@ typedef struct {
     const char *ini_mouse_drv;
     const char *ini_mouse_vxd;
 
+    /* Live Win9x PnP (HKEY_DYN_DATA\Config Manager\Enum) input state */
+    int         pnp_kbd_found;
+    DWORD       pnp_kbd_status;
+    DWORD       pnp_kbd_problem;
+    const char *pnp_kbd_bus;
+    const char *pnp_kbd_state;
+    const char *pnp_kbd_inf;
+    const char *pnp_kbd_vxd;
+
+    int         pnp_mouse_found;
+    DWORD       pnp_mouse_status;
+    DWORD       pnp_mouse_problem;
+    const char *pnp_mouse_bus;
+    const char *pnp_mouse_state;
+    const char *pnp_mouse_inf;
+    const char *pnp_mouse_vxd;
+
+    const char *pci_uhci_state;
+    const char *pci_xhci_state;
+
     /* Interactive gesture state (non-sensitive aggregates only) */
-    int    tab_pass;
-    DWORD  tab_down_count;
-    DWORD  tab_up_count;
-    int    focus_on_target;
+    int         tab_pass;
+    DWORD       tab_down_count;
+    DWORD       tab_up_count;
+    int         focus_on_target;
 
-    int    move_pass;
-    int    move_anchored;
-    int    move_anchor_x;
-    int    move_anchor_y;
-    int    move_prev_x;
-    int    move_prev_y;
-    DWORD  move_events;
-    DWORD  move_travel_px;
-    DWORD  move_span_px;
+    int         move_pass;
+    int         move_anchored;
+    int         move_anchor_x;
+    int         move_anchor_y;
+    int         move_prev_x;
+    int         move_prev_y;
+    DWORD       move_events;
+    DWORD       move_travel_px;
+    DWORD       move_span_px;
 
-    int    click_pass;
-    int    target_armed;
-    int    close_armed;
-    DWORD  click_down_count;
-    DWORD  click_up_count;
+    int         click_pass;
+    int         target_armed;
+    int         close_armed;
+    DWORD       click_down_count;
+    DWORD       click_up_count;
+    DWORD       wheel_events;
 
     /* Timing and completion state */
-    DWORD  start_tick;
-    DWORD  elapsed_ms;
-    int    finished;
-    int    final_pass;
-    int    artifact_written;
-    int    artifact_write_ok;
+    DWORD       start_tick;
+    DWORD       elapsed_ms;
+    int         finished;
+    int         final_pass;
+    int         artifact_written;
+    int         artifact_write_ok;
     const char *reason;
 
     /* Config */
-    AppConfig cfg;
+    AppConfig   cfg;
 } AppState;
 
 static AppState g_app;
+static char g_report_buf[REPORT_CAP];
 
 /* Initialized writable globals ensure a valid non-zero PE32 BaseOfData. */
 static RECT g_target_rect = { 100, 218, 360, 264 };
@@ -123,8 +167,8 @@ ZeroBytes(void *ptr, DWORD count)
 {
     volatile unsigned char *p = (volatile unsigned char *)ptr;
     DWORD i;
-    for (i = 0; i < count; i++) {
-        p[i] = 0;
+    for (i = 0u; i < count; i++) {
+        p[i] = 0u;
     }
 }
 
@@ -140,9 +184,9 @@ AsciiLower(char c)
 static DWORD
 StrLenA(const char *s)
 {
-    DWORD n = 0;
+    DWORD n = 0u;
     if (!s) {
-        return 0;
+        return 0u;
     }
     while (s[n] != '\0') {
         n++;
@@ -153,7 +197,7 @@ StrLenA(const char *s)
 static int
 StrEqIgnoreCaseA(const char *a, const char *b)
 {
-    DWORD i = 0;
+    DWORD i = 0u;
     while (a[i] != '\0' && b[i] != '\0') {
         if (AsciiLower(a[i]) != AsciiLower(b[i])) {
             return 0;
@@ -166,7 +210,7 @@ StrEqIgnoreCaseA(const char *a, const char *b)
 static int
 StrStartsWithIgnoreCaseA(const char *s, const char *prefix)
 {
-    DWORD i = 0;
+    DWORD i = 0u;
     while (prefix[i] != '\0') {
         if (s[i] == '\0' || AsciiLower(s[i]) != AsciiLower(prefix[i])) {
             return 0;
@@ -181,11 +225,11 @@ StrContainsIgnoreCaseA(const char *haystack, const char *needle)
 {
     DWORD i;
     DWORD nlen = StrLenA(needle);
-    if (nlen == 0) {
+    if (nlen == 0u) {
         return 1;
     }
-    for (i = 0; haystack[i] != '\0'; i++) {
-        DWORD j = 0;
+    for (i = 0u; haystack[i] != '\0'; i++) {
+        DWORD j = 0u;
         while (j < nlen && haystack[i + j] != '\0' &&
                AsciiLower(haystack[i + j]) == AsciiLower(needle[j])) {
             j++;
@@ -200,8 +244,8 @@ StrContainsIgnoreCaseA(const char *haystack, const char *needle)
 static int
 CopyStrSafe(char *dst, DWORD cap, const char *src)
 {
-    DWORD i = 0;
-    if (cap == 0) {
+    DWORD i = 0u;
+    if (cap == 0u) {
         return 0;
     }
     while (src[i] != '\0') {
@@ -217,10 +261,20 @@ CopyStrSafe(char *dst, DWORD cap, const char *src)
 }
 
 static int
+AppendStrSafe(char *dst, DWORD cap, const char *src)
+{
+    DWORD cur = StrLenA(dst);
+    if (cur >= cap) {
+        return 0;
+    }
+    return CopyStrSafe(dst + cur, cap - cur, src);
+}
+
+static int
 ParseU32(const char *s, DWORD *out_val)
 {
-    DWORD val = 0;
-    DWORD i = 0;
+    DWORD val = 0u;
+    DWORD i = 0u;
     if (!s || s[0] == '\0') {
         return 0;
     }
@@ -245,10 +299,10 @@ static void
 BufInit(StrBuf *b, char *storage, DWORD cap)
 {
     b->data = storage;
-    b->len = 0;
+    b->len = 0u;
     b->cap = cap;
     b->overflow = 0;
-    if (cap > 0) {
+    if (cap > 0u) {
         b->data[0] = '\0';
     }
 }
@@ -267,7 +321,7 @@ BufPutChar(StrBuf *b, char c)
 static void
 BufPutStr(StrBuf *b, const char *s)
 {
-    DWORD i = 0;
+    DWORD i = 0u;
     if (!s) {
         return;
     }
@@ -281,16 +335,16 @@ static void
 BufPutU32(StrBuf *b, DWORD v)
 {
     char tmp[12];
-    DWORD n = 0;
-    if (v == 0) {
+    DWORD n = 0u;
+    if (v == 0u) {
         BufPutChar(b, '0');
         return;
     }
-    while (v > 0 && n < sizeof(tmp)) {
+    while (v > 0u && n < (DWORD)sizeof(tmp)) {
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     }
-    while (n > 0) {
+    while (n > 0u) {
         BufPutChar(b, tmp[--n]);
     }
 }
@@ -355,7 +409,7 @@ SatAddCap(DWORD cur, DWORD delta, DWORD cap)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Command-line parsing (zero CRT, handles quoted Win95 paths)               */
+/* Command-line parsing (zero CRT, handles quoted Win9x paths)               */
 /* ------------------------------------------------------------------------- */
 
 static const char *
@@ -370,13 +424,13 @@ SkipSpaces(const char *p)
 static const char *
 NextToken(const char *p, char *out, DWORD cap, int *truncated)
 {
-    DWORD len = 0;
+    DWORD len = 0u;
     int in_quotes = 0;
 
     *truncated = 0;
     p = SkipSpaces(p);
     if (*p == '\0') {
-        if (cap > 0) {
+        if (cap > 0u) {
             out[0] = '\0';
         }
         return p;
@@ -398,7 +452,7 @@ NextToken(const char *p, char *out, DWORD cap, int *truncated)
         }
         p++;
     }
-    if (cap > 0) {
+    if (cap > 0u) {
         out[len] = '\0';
     }
     return p;
@@ -439,6 +493,10 @@ ParseCommandLine(AppConfig *cfg)
                 cfg->auto_exit = 1;
                 continue;
             }
+            if (StrEqIgnoreCaseA(arg, "probe")) {
+                cfg->probe_only = 1;
+                continue;
+            }
             if (StrStartsWithIgnoreCaseA(arg, "out:")) {
                 const char *path = arg + 4;
                 if (path[0] == '\0' || !CopyStrSafe(cfg->out_path, MAX_OUT_PATH, path)) {
@@ -448,7 +506,7 @@ ParseCommandLine(AppConfig *cfg)
                 continue;
             }
             if (StrStartsWithIgnoreCaseA(arg, "timeout:")) {
-                DWORD secs = 0;
+                DWORD secs = 0u;
                 if (!ParseU32(arg + 8, &secs) || secs > 86400u) {
                     cfg->bad_args = 1;
                     return;
@@ -465,8 +523,54 @@ ParseCommandLine(AppConfig *cfg)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Win95 driver capability & SYSTEM.INI binding inspection (read-only)       */
+/* Win95/98/Me driver capability, SYSTEM.INI & live PnP inspection           */
 /* ------------------------------------------------------------------------- */
+
+static const char *
+ClassifyOsEdition(DWORD platform, DWORD major, DWORD minor, DWORD build, const char *csd)
+{
+    if (platform != VER_PLATFORM_WIN32_WINDOWS) {
+        return "NON_WIN9X";
+    }
+    if (major == 4u && minor == 0u) {
+        if (build >= 1111u || StrContainsIgnoreCaseA(csd, "B") ||
+            StrContainsIgnoreCaseA(csd, "C")) {
+            return "WIN95_OSR2";
+        }
+        return "WIN95";
+    }
+    if (major == 4u && minor == 10u) {
+        if (build >= 2222u) {
+            return "WIN98_SE";
+        }
+        if (build >= 1998u) {
+            return "WIN98_FE";
+        }
+        return "WIN98_OTHER";
+    }
+    if (major == 4u && minor == 90u) {
+        return "WINME";
+    }
+    return "WIN9X_OTHER";
+}
+
+static const char *
+ClassifyTargetTag(const char *edition)
+{
+    if (StrEqIgnoreCaseA(edition, "WIN95") || StrEqIgnoreCaseA(edition, "WIN95_OSR2")) {
+        return "J516C_WIN95_PS2";
+    }
+    if (StrEqIgnoreCaseA(edition, "WIN98_FE")) {
+        return "J516C_WIN98FE_PS2";
+    }
+    if (StrEqIgnoreCaseA(edition, "WIN98_SE")) {
+        return "J516C_WIN98SE_PS2";
+    }
+    if (StrEqIgnoreCaseA(edition, "WINME")) {
+        return "J516C_WINME_PS2";
+    }
+    return "J516C_WIN9X_PS2";
+}
 
 static const char *
 ClassifyIniKbdDrv(const char *val)
@@ -525,6 +629,247 @@ ClassifyIniMouseVxd(const char *val)
     return "CUSTOM";
 }
 
+static int
+ReadRegStr(HKEY key, const char *name, char *buf, DWORD cap)
+{
+    DWORD type = 0u;
+    DWORD sz = cap;
+    if (cap == 0u) {
+        return 0;
+    }
+    buf[0] = '\0';
+    if (RegQueryValueExA(key, name, NULL, &type, (LPBYTE)buf, &sz) != ERROR_SUCCESS) {
+        return 0;
+    }
+    if (type != REG_SZ || sz == 0u || sz > cap) {
+        buf[0] = '\0';
+        return 0;
+    }
+    buf[sz - 1u] = '\0';
+    return 1;
+}
+
+static int
+ReadRegDwordOrBin4(HKEY key, const char *name, DWORD *out_val)
+{
+    DWORD type = 0u;
+    BYTE raw[4];
+    DWORD sz = (DWORD)sizeof(raw);
+    if (RegQueryValueExA(key, name, NULL, &type, raw, &sz) != ERROR_SUCCESS) {
+        return 0;
+    }
+    if ((type == REG_DWORD || type == REG_BINARY) && sz == 4u) {
+        *out_val = (DWORD)raw[0] | ((DWORD)raw[1] << 8) |
+                   ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
+        return 1;
+    }
+    return 0;
+}
+
+static const char *
+ClassifyBus(const char *hwkey)
+{
+    if (StrStartsWithIgnoreCaseA(hwkey, "ACPI\\")) {
+        return "ACPI";
+    }
+    if (StrStartsWithIgnoreCaseA(hwkey, "ROOT\\")) {
+        return "ROOT";
+    }
+    if (StrStartsWithIgnoreCaseA(hwkey, "BIOS\\")) {
+        return "BIOS";
+    }
+    if (StrStartsWithIgnoreCaseA(hwkey, "HID\\") || StrStartsWithIgnoreCaseA(hwkey, "USB\\")) {
+        return "HID";
+    }
+    return "OTHER";
+}
+
+static const char *
+ClassifyDevState(int found, DWORD status, DWORD problem)
+{
+    if (!found) {
+        return "NONE";
+    }
+    if ((status & DN_HAS_PROBLEM) != 0u || problem != 0u) {
+        return "PROBLEM";
+    }
+    if ((status & DN_STARTED) != 0u) {
+        return "STARTED";
+    }
+    return "STOPPED";
+}
+
+static const char *
+ClassifyUsbState(DWORD status, DWORD problem)
+{
+    if ((status & DN_HAS_PROBLEM) != 0u || problem != 0u) {
+        return (problem == 28u) ? "PROBLEM_28" : "PROBLEM";
+    }
+    if ((status & DN_STARTED) != 0u) {
+        return "STARTED";
+    }
+    return "STOPPED";
+}
+
+static void
+InspectKbdClass(const char *driver_rel, AppState *st)
+{
+    char path[256];
+    char val[128];
+    HKEY cls = NULL;
+
+    if (!CopyStrSafe(path, (DWORD)sizeof(path), "System\\CurrentControlSet\\Services\\Class\\") ||
+        !AppendStrSafe(path, (DWORD)sizeof(path), driver_rel)) {
+        return;
+    }
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0u, KEY_READ, &cls) != ERROR_SUCCESS) {
+        return;
+    }
+    if (ReadRegStr(cls, "InfPath", val, (DWORD)sizeof(val))) {
+        st->pnp_kbd_inf = StrContainsIgnoreCaseA(val, "keyboard.inf") ? "KEYBOARD" : "CUSTOM";
+    }
+    if (ReadRegStr(cls, "DevLoader", val, (DWORD)sizeof(val))) {
+        st->pnp_kbd_vxd = ClassifyIniKbdVxd(val);
+    }
+    RegCloseKey(cls);
+}
+
+static void
+InspectMouseClass(const char *driver_rel, AppState *st)
+{
+    char path[256];
+    char val[128];
+    char devl[64];
+    char mdrv[64];
+    HKEY cls = NULL;
+
+    if (!CopyStrSafe(path, (DWORD)sizeof(path), "System\\CurrentControlSet\\Services\\Class\\") ||
+        !AppendStrSafe(path, (DWORD)sizeof(path), driver_rel)) {
+        return;
+    }
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0u, KEY_READ, &cls) != ERROR_SUCCESS) {
+        return;
+    }
+    if (ReadRegStr(cls, "InfPath", val, (DWORD)sizeof(val))) {
+        st->pnp_mouse_inf = StrContainsIgnoreCaseA(val, "msmouse.inf") ? "MSMOUSE" : "CUSTOM";
+    }
+    devl[0] = '\0';
+    mdrv[0] = '\0';
+    ReadRegStr(cls, "DevLoader", devl, (DWORD)sizeof(devl));
+    ReadRegStr(cls, "MouseDriver", mdrv, (DWORD)sizeof(mdrv));
+    if (StrContainsIgnoreCaseA(devl, "*vmouse") || StrContainsIgnoreCaseA(devl, "vmouse.vxd")) {
+        if (StrContainsIgnoreCaseA(mdrv, "msmouse.vxd") || StrContainsIgnoreCaseA(mdrv, "lmouse.vxd")) {
+            st->pnp_mouse_vxd = "OK";
+        } else if (mdrv[0] == '\0') {
+            st->pnp_mouse_vxd = "VMOUSE_ONLY";
+        } else {
+            st->pnp_mouse_vxd = "CUSTOM";
+        }
+    } else if (devl[0] != '\0') {
+        st->pnp_mouse_vxd = "CUSTOM";
+    }
+    RegCloseKey(cls);
+}
+
+static void
+ProbeLiveInputPnp(AppState *st)
+{
+    HKEY dyn = NULL;
+    DWORD idx;
+    char sub[64];
+
+    st->pnp_kbd_bus = "NONE";
+    st->pnp_kbd_state = "NONE";
+    st->pnp_kbd_inf = "MISSING";
+    st->pnp_kbd_vxd = "MISSING";
+    st->pnp_mouse_bus = "NONE";
+    st->pnp_mouse_state = "NONE";
+    st->pnp_mouse_inf = "MISSING";
+    st->pnp_mouse_vxd = "MISSING";
+    st->pci_uhci_state = "ABSENT";
+    st->pci_xhci_state = "ABSENT";
+
+    if (RegOpenKeyExA(HKEY_DYN_DATA, "Config Manager\\Enum", 0u, KEY_READ, &dyn) != ERROR_SUCCESS) {
+        return;
+    }
+
+    for (idx = 0u; ; idx++) {
+        DWORD sub_len = (DWORD)sizeof(sub);
+        HKEY node = NULL;
+        char hwkey[256];
+        char enum_path[280];
+        char cls[64];
+        char drv_rel[64];
+        DWORD status = 0u;
+        DWORD problem = 0u;
+        int is_kbd;
+        int is_mouse;
+
+        if (RegEnumKeyExA(dyn, idx, sub, &sub_len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+            break;
+        }
+        if (RegOpenKeyExA(dyn, sub, 0u, KEY_READ, &node) != ERROR_SUCCESS) {
+            continue;
+        }
+        if (!ReadRegStr(node, "HardWareKey", hwkey, (DWORD)sizeof(hwkey))) {
+            RegCloseKey(node);
+            continue;
+        }
+        ReadRegDwordOrBin4(node, "Status", &status);
+        ReadRegDwordOrBin4(node, "Problem", &problem);
+        RegCloseKey(node);
+
+        if (StrStartsWithIgnoreCaseA(hwkey, "PCI\\VEN_8086&DEV_7020")) {
+            st->pci_uhci_state = ClassifyUsbState(status, problem);
+            continue;
+        }
+        if (StrStartsWithIgnoreCaseA(hwkey, "PCI\\VEN_1B36&DEV_000D")) {
+            st->pci_xhci_state = ClassifyUsbState(status, problem);
+            continue;
+        }
+
+        cls[0] = '\0';
+        drv_rel[0] = '\0';
+        if (CopyStrSafe(enum_path, (DWORD)sizeof(enum_path), "Enum\\") &&
+            AppendStrSafe(enum_path, (DWORD)sizeof(enum_path), hwkey)) {
+            HKEY ek = NULL;
+            if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, enum_path, 0u, KEY_READ, &ek) == ERROR_SUCCESS) {
+                ReadRegStr(ek, "Class", cls, (DWORD)sizeof(cls));
+                ReadRegStr(ek, "Driver", drv_rel, (DWORD)sizeof(drv_rel));
+                RegCloseKey(ek);
+            }
+        }
+
+        is_kbd = StrContainsIgnoreCaseA(hwkey, "PNP0303") || StrEqIgnoreCaseA(cls, "Keyboard");
+        is_mouse = StrContainsIgnoreCaseA(hwkey, "PNP0F13") ||
+                   StrContainsIgnoreCaseA(hwkey, "PNP0F0E") ||
+                   StrEqIgnoreCaseA(cls, "Mouse");
+
+        if (is_kbd && (!st->pnp_kbd_found || (status & DN_STARTED) != 0u)) {
+            st->pnp_kbd_found = 1;
+            st->pnp_kbd_status = status;
+            st->pnp_kbd_problem = problem;
+            st->pnp_kbd_bus = ClassifyBus(hwkey);
+            st->pnp_kbd_state = ClassifyDevState(1, status, problem);
+            if (drv_rel[0] != '\0') {
+                InspectKbdClass(drv_rel, st);
+            }
+        }
+        if (is_mouse && (!st->pnp_mouse_found || (status & DN_STARTED) != 0u)) {
+            st->pnp_mouse_found = 1;
+            st->pnp_mouse_status = status;
+            st->pnp_mouse_problem = problem;
+            st->pnp_mouse_bus = ClassifyBus(hwkey);
+            st->pnp_mouse_state = ClassifyDevState(1, status, problem);
+            if (drv_rel[0] != '\0') {
+                InspectMouseClass(drv_rel, st);
+            }
+        }
+    }
+
+    RegCloseKey(dyn);
+}
+
 static void
 ProbeDrivers(AppState *st)
 {
@@ -538,7 +883,15 @@ ProbeDrivers(AppState *st)
         st->os_minor = osvi.dwMinorVersion;
         st->os_build = osvi.dwBuildNumber & 0xFFFFu;
         st->os_platform = osvi.dwPlatformId;
+        st->os_edition = ClassifyOsEdition(
+            st->os_platform, st->os_major, st->os_minor, st->os_build, osvi.szCSDVersion);
+    } else {
+        st->os_edition = "UNKNOWN";
     }
+    st->target_tag = ClassifyTargetTag(st->os_edition);
+    st->is_98_or_me = (st->os_platform == VER_PLATFORM_WIN32_WINDOWS &&
+                       st->os_major == 4u && st->os_minor >= 10u) ? 1 : 0;
+    st->safe_mode = GetSystemMetrics(SM_CLEANBOOT);
 
     st->screen_w = GetSystemMetrics(SM_CXSCREEN);
     st->screen_h = GetSystemMetrics(SM_CYSCREEN);
@@ -550,6 +903,9 @@ ProbeDrivers(AppState *st)
     st->mouse_present = GetSystemMetrics(SM_MOUSEPRESENT) ? 1 : 0;
     st->mouse_buttons = GetSystemMetrics(SM_CMOUSEBUTTONS);
     st->mouse_swap = GetSystemMetrics(SM_SWAPBUTTON) ? 1 : 0;
+    st->mouse_wheel_present = GetSystemMetrics(SM_MOUSEWHEELPRESENT) ? 1 : 0;
+
+    ProbeLiveInputPnp(st);
 
     ZeroBytes(ini_val, (DWORD)sizeof(ini_val));
     GetPrivateProfileStringA("boot", "keyboard.drv", "", ini_val, (DWORD)sizeof(ini_val), "system.ini");
@@ -557,7 +913,11 @@ ProbeDrivers(AppState *st)
 
     ZeroBytes(ini_val, (DWORD)sizeof(ini_val));
     GetPrivateProfileStringA("386Enh", "keyboard", "", ini_val, (DWORD)sizeof(ini_val), "system.ini");
-    st->ini_kbd_vxd = ClassifyIniKbdVxd(ini_val);
+    if (ini_val[0] == '\0' && st->is_98_or_me && StrEqIgnoreCaseA(st->pnp_kbd_state, "STARTED")) {
+        st->ini_kbd_vxd = "PNP_OMITTED";
+    } else {
+        st->ini_kbd_vxd = ClassifyIniKbdVxd(ini_val);
+    }
 
     ZeroBytes(ini_val, (DWORD)sizeof(ini_val));
     GetPrivateProfileStringA("boot", "mouse.drv", "", ini_val, (DWORD)sizeof(ini_val), "system.ini");
@@ -565,13 +925,29 @@ ProbeDrivers(AppState *st)
 
     ZeroBytes(ini_val, (DWORD)sizeof(ini_val));
     GetPrivateProfileStringA("386Enh", "mouse", "", ini_val, (DWORD)sizeof(ini_val), "system.ini");
-    st->ini_mouse_vxd = ClassifyIniMouseVxd(ini_val);
+    if (ini_val[0] == '\0' && st->is_98_or_me && StrEqIgnoreCaseA(st->pnp_mouse_state, "STARTED")) {
+        st->ini_mouse_vxd = "PNP_OMITTED";
+    } else {
+        st->ini_mouse_vxd = ClassifyIniMouseVxd(ini_val);
+    }
 }
 
 static int
 DriverCapsReady(const AppState *st)
 {
     return (st->kbd_type > 0) && (st->mouse_present != 0) && (st->mouse_buttons >= 1);
+}
+
+static int
+PnpInputHealthy(const AppState *st)
+{
+    if (st->pnp_kbd_found && StrEqIgnoreCaseA(st->pnp_kbd_state, "PROBLEM")) {
+        return 0;
+    }
+    if (st->pnp_mouse_found && StrEqIgnoreCaseA(st->pnp_mouse_state, "PROBLEM")) {
+        return 0;
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -581,24 +957,26 @@ DriverCapsReady(const AppState *st)
 static int
 WriteArtifact(AppState *st)
 {
-    char text[1024];
     StrBuf sb;
     HANDLE hFile;
-    DWORD written = 0;
+    DWORD written = 0u;
     BOOL ok;
 
     st->elapsed_ms = (DWORD)(GetTickCount() - st->start_tick);
 
-    BufInit(&sb, text, (DWORD)sizeof(text));
+    BufInit(&sb, g_report_buf, (DWORD)sizeof(g_report_buf));
     BufPutKVStr(&sb, "GLASS9X_INPUT_EXERCISE", "1");
-    BufPutKVStr(&sb, "TARGET", "J516C_WIN95_PS2");
+    BufPutKVStr(&sb, "MODE", st->cfg.probe_only ? "PROBE" : "INTERACTIVE");
+    BufPutKVStr(&sb, "TARGET", st->target_tag ? st->target_tag : "J516C_WIN9X_PS2");
     BufPutKVStr(&sb, "RESULT", st->final_pass ? "PASS" : "FAIL");
     BufPutKVStr(&sb, "REASON", st->reason ? st->reason : "UNKNOWN");
 
+    BufPutKVStr(&sb, "OS_EDITION", st->os_edition ? st->os_edition : "UNKNOWN");
     BufPutKVU32(&sb, "OS_MAJOR", st->os_major);
     BufPutKVU32(&sb, "OS_MINOR", st->os_minor);
     BufPutKVU32(&sb, "OS_BUILD", st->os_build);
     BufPutKVU32(&sb, "OS_PLATFORM", st->os_platform);
+    BufPutKVI32(&sb, "SAFE_MODE", st->safe_mode);
     BufPutKVI32(&sb, "SCREEN_W", st->screen_w);
     BufPutKVI32(&sb, "SCREEN_H", st->screen_h);
 
@@ -608,24 +986,41 @@ WriteArtifact(AppState *st)
     BufPutKVI32(&sb, "MOUSE_PRESENT", st->mouse_present);
     BufPutKVI32(&sb, "MOUSE_BUTTONS", st->mouse_buttons);
     BufPutKVI32(&sb, "MOUSE_SWAP", st->mouse_swap);
+    BufPutKVI32(&sb, "MOUSE_WHEEL_PRESENT", st->mouse_wheel_present);
 
     BufPutKVStr(&sb, "INI_KBD_DRV", st->ini_kbd_drv ? st->ini_kbd_drv : "UNKNOWN");
     BufPutKVStr(&sb, "INI_KBD_VXD", st->ini_kbd_vxd ? st->ini_kbd_vxd : "UNKNOWN");
     BufPutKVStr(&sb, "INI_MOUSE_DRV", st->ini_mouse_drv ? st->ini_mouse_drv : "UNKNOWN");
     BufPutKVStr(&sb, "INI_MOUSE_VXD", st->ini_mouse_vxd ? st->ini_mouse_vxd : "UNKNOWN");
 
-    BufPutKVStr(&sb, "GESTURE_TAB", st->tab_pass ? "PASS" : "FAIL");
+    BufPutKVStr(&sb, "PNP_KBD_BUS", st->pnp_kbd_bus ? st->pnp_kbd_bus : "NONE");
+    BufPutKVStr(&sb, "PNP_KBD_STATE", st->pnp_kbd_state ? st->pnp_kbd_state : "NONE");
+    BufPutKVU32(&sb, "PNP_KBD_PROBLEM", st->pnp_kbd_problem);
+    BufPutKVStr(&sb, "PNP_KBD_INF", st->pnp_kbd_inf ? st->pnp_kbd_inf : "MISSING");
+    BufPutKVStr(&sb, "PNP_KBD_VXD", st->pnp_kbd_vxd ? st->pnp_kbd_vxd : "MISSING");
+
+    BufPutKVStr(&sb, "PNP_MOUSE_BUS", st->pnp_mouse_bus ? st->pnp_mouse_bus : "NONE");
+    BufPutKVStr(&sb, "PNP_MOUSE_STATE", st->pnp_mouse_state ? st->pnp_mouse_state : "NONE");
+    BufPutKVU32(&sb, "PNP_MOUSE_PROBLEM", st->pnp_mouse_problem);
+    BufPutKVStr(&sb, "PNP_MOUSE_INF", st->pnp_mouse_inf ? st->pnp_mouse_inf : "MISSING");
+    BufPutKVStr(&sb, "PNP_MOUSE_VXD", st->pnp_mouse_vxd ? st->pnp_mouse_vxd : "MISSING");
+
+    BufPutKVStr(&sb, "PCI_UHCI_7020", st->pci_uhci_state ? st->pci_uhci_state : "ABSENT");
+    BufPutKVStr(&sb, "PCI_XHCI_000D", st->pci_xhci_state ? st->pci_xhci_state : "ABSENT");
+
+    BufPutKVStr(&sb, "GESTURE_TAB", st->cfg.probe_only ? "SKIPPED" : (st->tab_pass ? "PASS" : "FAIL"));
     BufPutKVU32(&sb, "TAB_DOWN_COUNT", st->tab_down_count);
     BufPutKVU32(&sb, "TAB_UP_COUNT", st->tab_up_count);
 
-    BufPutKVStr(&sb, "GESTURE_MOVE", st->move_pass ? "PASS" : "FAIL");
+    BufPutKVStr(&sb, "GESTURE_MOVE", st->cfg.probe_only ? "SKIPPED" : (st->move_pass ? "PASS" : "FAIL"));
     BufPutKVU32(&sb, "MOVE_EVENTS", st->move_events);
     BufPutKVU32(&sb, "MOVE_TRAVEL_PX", st->move_travel_px);
     BufPutKVU32(&sb, "MOVE_SPAN_PX", st->move_span_px);
 
-    BufPutKVStr(&sb, "GESTURE_CLICK", st->click_pass ? "PASS" : "FAIL");
+    BufPutKVStr(&sb, "GESTURE_CLICK", st->cfg.probe_only ? "SKIPPED" : (st->click_pass ? "PASS" : "FAIL"));
     BufPutKVU32(&sb, "CLICK_DOWN_COUNT", st->click_down_count);
     BufPutKVU32(&sb, "CLICK_UP_COUNT", st->click_up_count);
+    BufPutKVU32(&sb, "WHEEL_EVENTS", st->wheel_events);
 
     BufPutKVU32(&sb, "ELAPSED_MS", st->elapsed_ms);
 
@@ -639,7 +1034,7 @@ WriteArtifact(AppState *st)
     hFile = CreateFileA(
         st->cfg.out_path,
         GENERIC_WRITE,
-        0,
+        0u,
         NULL,
         CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
@@ -668,7 +1063,7 @@ FinalizeRun(HWND hwnd, int pass, const char *reason)
     g_app.final_pass = pass;
     g_app.reason = reason;
     WriteArtifact(&g_app);
-    if (g_app.cfg.timeout_sec > 0) {
+    if (g_app.cfg.timeout_sec > 0u) {
         KillTimer(hwnd, TIMER_ID_TIMEOUT);
     }
     if (pass && g_app.cfg.auto_exit) {
@@ -684,10 +1079,12 @@ EvaluateCompletion(HWND hwnd)
         return;
     }
     if (g_app.tab_pass && g_app.move_pass && g_app.click_pass) {
-        if (DriverCapsReady(&g_app)) {
-            FinalizeRun(hwnd, 1, "ALL_GESTURES_VERIFIED");
-        } else {
+        if (!DriverCapsReady(&g_app)) {
             FinalizeRun(hwnd, 0, "DRIVER_CAP_MISSING");
+        } else if (!PnpInputHealthy(&g_app)) {
+            FinalizeRun(hwnd, 0, "PNP_DEVICE_PROBLEM");
+        } else {
+            FinalizeRun(hwnd, 1, "ALL_GESTURES_VERIFIED");
         }
     }
 }
@@ -791,10 +1188,10 @@ PaintWindow(HWND hwnd)
     rc.bottom = 32;
     FillSolidRect(hdc, &rc, RGB(0, 0, 128));
     SetTextColor(hdc, RGB(255, 255, 255));
-    DrawTextA(hdc, "Glass9x Win95 Input Baseline (PS/2 Keyboard + Trackpad)",
+    DrawTextA(hdc, "Glass9x Win9x Input Baseline (PS/2 Keyboard + Trackpad)",
               -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    /* Driver & SYSTEM.INI summary box */
+    /* Driver & PnP summary box */
     rc.left = 16;
     rc.top = 40;
     rc.right = CLIENT_W - 16;
@@ -804,20 +1201,21 @@ PaintWindow(HWND hwnd)
     SetTextColor(hdc, RGB(0, 0, 0));
 
     BufInit(&sb, line, (DWORD)sizeof(line));
-    BufPutStr(&sb, "OS ");
+    BufPutStr(&sb, g_app.os_edition ? g_app.os_edition : "OS");
+    BufPutChar(&sb, ' ');
     BufPutU32(&sb, g_app.os_major);
     BufPutChar(&sb, '.');
     BufPutU32(&sb, g_app.os_minor);
     BufPutChar(&sb, '.');
     BufPutU32(&sb, g_app.os_build);
-    BufPutStr(&sb, " | KbdType:");
+    BufPutStr(&sb, " | Kbd:");
     BufPutI32(&sb, g_app.kbd_type);
-    BufPutStr(&sb, " Fn:");
-    BufPutI32(&sb, g_app.kbd_fnkeys);
     BufPutStr(&sb, " | Mouse:");
     BufPutStr(&sb, g_app.mouse_present ? "Yes" : "NO");
-    BufPutStr(&sb, " Btns:");
+    BufPutStr(&sb, " B:");
     BufPutI32(&sb, g_app.mouse_buttons);
+    BufPutStr(&sb, " W:");
+    BufPutI32(&sb, g_app.mouse_wheel_present);
     rc.left = 24;
     rc.top = 44;
     rc.right = CLIENT_W - 24;
@@ -825,13 +1223,15 @@ PaintWindow(HWND hwnd)
     DrawTextA(hdc, sb.data, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     BufInit(&sb, line, (DWORD)sizeof(line));
-    BufPutStr(&sb, "SYSTEM.INI: kbd=");
-    BufPutStr(&sb, g_app.ini_kbd_drv ? g_app.ini_kbd_drv : "?");
-    BufPutStr(&sb, " vkd=");
-    BufPutStr(&sb, g_app.ini_kbd_vxd ? g_app.ini_kbd_vxd : "?");
+    BufPutStr(&sb, "PnP: kbd=");
+    BufPutStr(&sb, g_app.pnp_kbd_bus ? g_app.pnp_kbd_bus : "?");
+    BufPutChar(&sb, '/');
+    BufPutStr(&sb, g_app.pnp_kbd_state ? g_app.pnp_kbd_state : "?");
     BufPutStr(&sb, " mouse=");
-    BufPutStr(&sb, g_app.ini_mouse_drv ? g_app.ini_mouse_drv : "?");
-    BufPutStr(&sb, " vmouse=");
+    BufPutStr(&sb, g_app.pnp_mouse_bus ? g_app.pnp_mouse_bus : "?");
+    BufPutChar(&sb, '/');
+    BufPutStr(&sb, g_app.pnp_mouse_state ? g_app.pnp_mouse_state : "?");
+    BufPutStr(&sb, " | INI=");
     BufPutStr(&sb, g_app.ini_mouse_vxd ? g_app.ini_mouse_vxd : "?");
     rc.top = 62;
     rc.bottom = 80;
@@ -928,7 +1328,7 @@ PaintWindow(HWND hwnd)
     } else {
         BufInit(&sb, line, (DWORD)sizeof(line));
         BufPutStr(&sb, "Complete all 3 gestures (any order). Esc/Close = FAIL");
-        if (g_app.cfg.timeout_sec > 0) {
+        if (g_app.cfg.timeout_sec > 0u) {
             DWORD elapsed_s = (DWORD)(GetTickCount() - g_app.start_tick) / 1000u;
             DWORD rem = (elapsed_s < g_app.cfg.timeout_sec)
                             ? (g_app.cfg.timeout_sec - elapsed_s)
@@ -967,7 +1367,7 @@ MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
         case WM_CREATE:
-            if (g_app.cfg.timeout_sec > 0) {
+            if (g_app.cfg.timeout_sec > 0u) {
                 SetTimer(hwnd, TIMER_ID_TIMEOUT, 250u, NULL);
             }
             return 0;
@@ -981,14 +1381,14 @@ MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
-                PostMessageA(hwnd, WM_CLOSE, 0, 0);
+                PostMessageA(hwnd, WM_CLOSE, 0u, 0L);
                 return 0;
             }
             if (wParam == VK_TAB && !g_app.finished) {
                 /* Ignore Alt+Tab / Ctrl+Tab and auto-repeat */
                 if ((GetKeyState(VK_MENU) & 0x8000) == 0 &&
                     (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
-                    ((lParam & 0x40000000L) == 0)) {
+                    ((lParam & 0x40000000L) == 0L)) {
                     g_app.tab_down_count = SatAddCap(g_app.tab_down_count, 1u, COUNTER_CAP);
                     g_app.focus_on_target = !g_app.focus_on_target;
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -1009,6 +1409,12 @@ MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
+            }
+            return 0;
+
+        case WM_MOUSEWHEEL:
+            if (!g_app.finished) {
+                g_app.wheel_events = SatAddCap(g_app.wheel_events, 1u, COUNTER_CAP);
             }
             return 0;
 
@@ -1105,7 +1511,7 @@ MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
 
             if (was_close && PtInRect(&g_close_rect, pt)) {
-                PostMessageA(hwnd, WM_CLOSE, 0, 0);
+                PostMessageA(hwnd, WM_CLOSE, 0u, 0L);
                 return 0;
             }
 
@@ -1125,7 +1531,7 @@ MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
 
         case WM_TIMER:
-            if (wParam == TIMER_ID_TIMEOUT && !g_app.finished && g_app.cfg.timeout_sec > 0) {
+            if (wParam == TIMER_ID_TIMEOUT && !g_app.finished && g_app.cfg.timeout_sec > 0u) {
                 DWORD elapsed_ms = (DWORD)(GetTickCount() - g_app.start_tick);
                 DWORD limit_ms = g_app.cfg.timeout_sec * 1000u;
                 if (elapsed_ms >= limit_ms) {
@@ -1185,11 +1591,11 @@ WinMainCRTStartup(void)
     if (g_app.cfg.show_help) {
         MessageBoxA(
             NULL,
-            "Glass9x Win95 PS/2 Input Exercise\r\n\r\n"
-            "Usage: G9XINPT.EXE [/out:<file>] [/timeout:<sec>] [/autoexit]\r\n\r\n"
-            "Tests Win95 keyboard and trackpad/mouse drivers via non-sensitive\r\n"
-            "gestures (Tab, pointer move, target left-click) and writes a\r\n"
-            "minimal pass/fail artifact (default: G9XINPT.TXT).\r\n"
+            "Glass9x Win9x PS/2 Input Exercise & Probe\r\n\r\n"
+            "Usage: G9XINPT.EXE [/out:<file>] [/timeout:<sec>] [/autoexit] [/probe]\r\n\r\n"
+            "Tests Win95/98/Me keyboard and trackpad/mouse drivers via non-sensitive\r\n"
+            "gestures (Tab, pointer move, target left-click) or writes a read-only\r\n"
+            "capability and live PnP snapshot with /probe (default: G9XINPT.TXT).\r\n"
             "Exit codes: 0=PASS, 1=FAIL, 2=ERROR.",
             APP_WINDOW_TITLE,
             MB_OK | MB_ICONINFORMATION);
@@ -1200,7 +1606,7 @@ WinMainCRTStartup(void)
         MessageBoxA(
             NULL,
             "Invalid arguments.\r\n"
-            "Usage: G9XINPT.EXE [/out:<file>] [/timeout:<sec>] [/autoexit]",
+            "Usage: G9XINPT.EXE [/out:<file>] [/timeout:<sec>] [/autoexit] [/probe]",
             APP_WINDOW_TITLE,
             MB_OK | MB_ICONERROR);
         ExitProcess(EXIT_CODE_ERROR);
@@ -1208,6 +1614,23 @@ WinMainCRTStartup(void)
 
     g_app.start_tick = GetTickCount();
     ProbeDrivers(&g_app);
+
+    if (g_app.cfg.probe_only) {
+        if (!DriverCapsReady(&g_app)) {
+            g_app.final_pass = 0;
+            g_app.reason = "DRIVER_CAP_MISSING";
+        } else if (!PnpInputHealthy(&g_app)) {
+            g_app.final_pass = 0;
+            g_app.reason = "PNP_DEVICE_PROBLEM";
+        } else {
+            g_app.final_pass = 1;
+            g_app.reason = "PROBE_OK";
+        }
+        if (!WriteArtifact(&g_app)) {
+            ExitProcess(EXIT_CODE_ERROR);
+        }
+        ExitProcess(g_app.final_pass ? EXIT_CODE_PASS : EXIT_CODE_FAIL);
+    }
 
     hInst = GetModuleHandleA(NULL);
 
@@ -1232,7 +1655,7 @@ WinMainCRTStartup(void)
     wr.top = 0;
     wr.right = CLIENT_W;
     wr.bottom = CLIENT_H;
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    AdjustWindowRectEx(&wr, style, FALSE, 0u);
     win_w = wr.right - wr.left;
     win_h = wr.bottom - wr.top;
 
@@ -1240,7 +1663,7 @@ WinMainCRTStartup(void)
     pos_y = (g_app.screen_h > win_h) ? ((g_app.screen_h - win_h) / 2) : 0;
 
     hwnd = CreateWindowExA(
-        0,
+        0u,
         APP_CLASS_NAME,
         APP_WINDOW_TITLE,
         style,
@@ -1265,7 +1688,7 @@ WinMainCRTStartup(void)
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
 
-    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+    while (GetMessageA(&msg, NULL, 0u, 0u) > 0) {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
