@@ -12,6 +12,10 @@ void g9_hw_log (const char *phase, UINT64 a, UINT64 b, UINT64 c) {
   DEBUG ((DEBUG_ERROR, "[G9AGX] %a %lx %lx %lx\r\n", phase, a, b, c));
 }
 
+void g9_hw_reuse (unsigned draw, UINT64 target, UINT64 texture) {
+  DEBUG ((DEBUG_ERROR, "[G9UPLOAD] %u %lu %lu\r\n", draw, target, texture));
+}
+
 void g9_hw_delay (unsigned us) { MicroSecondDelay (us); }
 
 static BOOLEAN G9GpuProp (const char *node, const char *name, UINT64 *v, UINTN bytes) {

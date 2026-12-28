@@ -9,20 +9,21 @@ from devices import require_backend, resolve, selection
 from stage import ROOT, FILES, fingerprint
 
 
-def package(device, *, graphics=False, inventory=False):
+def package(device, *, graphics=False, extended=False, inventory=False):
     if inventory:
         names = ("G9XBUS.EXE", "G9XUSB.EXE")
         files = {"G9X/" + name: (ROOT / "build" / name).read_bytes() for name in names}
         readme = Path(__file__).with_name("INVENTORY.TXT")
         target = ROOT / "build" / f"Glass9x-{device['target']}-inventory.zip"
-    elif graphics:
+    elif graphics or extended:
         require_backend(device, "graphics")
         directory = ROOT / "drivers/graphics/build"
-        from lab.graphics_disk import APPLICATIONS, LIBRARIES
-        names = (*LIBRARIES, *APPLICATIONS)
+        from lab.graphics_disk import APPLICATIONS, EXTENDED, LIBRARIES
+        names = LIBRARIES + APPLICATIONS + (EXTENDED if extended else ())
         files = {"G9X/" + name: (directory / name).read_bytes() for name in names}
         readme = ROOT / "drivers/graphics/LAB.TXT"
-        target = ROOT / "build/Glass9x-G9R1-Lab.zip"
+        profile = "Lab-Extended" if extended else "Lab"
+        target = ROOT / "build" / f"Glass9x-G9R1-{profile}.zip"
     else:
         require_backend(device, "desktop")
         files = {"G9X/" + name: (ROOT / "build" / name).read_bytes() for name in FILES}
@@ -48,10 +49,13 @@ if __name__ == "__main__":
     selection(parser)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--graphics", action="store_true", help="package only the G9R1 lab clients")
+    modes.add_argument("--graphics-extended", action="store_true",
+                       help="include the optional compatibility and fullscreen clients")
     modes.add_argument("--inventory", action="store_true", help="only read-only PCI and USB probes")
     args = parser.parse_args()
     try:
         device = resolve(args, legacy=not args.inventory)
-        package(device, graphics=args.graphics, inventory=args.inventory)
+        package(device, graphics=args.graphics, extended=args.graphics_extended,
+                inventory=args.inventory)
     except ValueError as exc:
         parser.error(str(exc))

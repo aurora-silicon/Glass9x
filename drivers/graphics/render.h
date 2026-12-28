@@ -28,6 +28,11 @@ static unsigned G9Get(CSM_MACHINE *m, unsigned port)
 }
 
 /* The EFI build allocates auxiliary planes in CPU-only reserved RAM. */
+/* CPU writes invalidate the corresponding copy on a retaining backend.
+ * All other backends consume the CPU arrays on every draw. */
+#ifndef G9_CPU_WRITE
+#define G9_CPU_WRITE(command) ((void)0)
+#endif
 #ifndef G9_STORAGE
 static G9Storage G9HostStorage;
 #define G9_STORAGE() (&G9HostStorage)
@@ -82,10 +87,12 @@ static void G9Put(CSM_MACHINE *m, unsigned port, unsigned val)
     switch (val) {
     case G9_CLEAR:
         if (n != 1) return;
+        G9_CPU_WRITE(G9_CLEAR);
         for (unsigned i = 0; i < s->width*s->height; ++i) s->pixels[i] = p[0] | 0xff000000u;
         break;
     case G9_Z_CLEAR:
         if (n != 1 || p[0] > 65535u) return;
+        G9_CPU_WRITE(G9_Z_CLEAR);
         for (unsigned i=0; i<s->width*s->height; ++i) s->planes->depth[i]=p[0];
         break;
     case G9_UPLOAD:
@@ -95,6 +102,7 @@ static void G9Put(CSM_MACHINE *m, unsigned port, unsigned val)
         break;
     case G9_BIND:
         if (n || !incoming) return;
+        G9_CPU_WRITE(G9_BIND);
         for (unsigned i=0; i<incoming; ++i) s->planes->texture[i]=s->planes->upload[i];
         s->tw=iw;
         s->th=ih;

@@ -1,12 +1,19 @@
-# Glass9x DirectDraw 7 Frontend (`DDRAW.DLL` and `DDTEST.EXE`)
+# Glass9x DirectDraw 1/2/7 Frontend (`DDRAW.DLL`, `DDTEST.EXE`, and opt-in `DDFSTEST.EXE`)
 
-Original Win32 i486 DirectDraw 7 (`DirectDrawCreateEx`, `IDirectDraw7`,
-`IDirectDrawSurface7`, `IDirectDrawClipper`, and optional `IDirect3D7` bridge)
+Original Win32 i486 DirectDraw 1/2/7 (`DirectDrawCreate`, `DirectDrawCreateEx`,
+`IDirectDraw`, `IDirectDraw2`, `IDirectDraw7`, `IDirectDrawSurface` v1..v4/v7,
+`IDirectDrawClipper`, and optional `IDirect3D7` bridge)
 for Windows 95, Windows 98 SE, and Windows Me, backed by `G9XGPU.DLL`
 (`../g9xgpu.h`) and optional sibling `G9XD3D.DLL` (`../d3d/g9xd3d.h`).
 
-App-local build outputs live in `../build/` (`DDRAW.DLL`, `libddraw.a`,
-`DDTEST.EXE`). System DLLs and other repository sources are not modified.
+App-local default build outputs live in `../build/` (`DDRAW.DLL`, `libddraw.a`,
+`DDTEST.EXE`). Opt-in fullscreen E2E targets (`DDFSTEST.EXE` and
+`ddraw_host_e2e`) are excluded from default `all`/`verify` so the existing
+239-draw lab suite and `Glass9x-G9R1-Lab.zip` remain unchanged. System DLLs
+and other repository sources are not modified.
+
+See [`FAILURE-MODES.md`](FAILURE-MODES.md) for the full Win9x P0 fullscreen and
+P1 DirectDraw failure-mode analysis written prior to implementation.
 
 ## Failure Modes Analyzed Before Implementation
 
@@ -118,32 +125,69 @@ All exports use Win32 `WINAPI` (`__stdcall`) with undecorated names:
   share storage and a reference count. Unimplemented methods return errors.
 - Unicode enumeration is unsupported on this ANSI path.
 
+The six [legacy video memory functions](vidmem.md) manage bounded heaps.
+Resolving these imports alone does not establish DirectSound compatibility.
+
 ### Interfaces and Methods
 
-- **`IDirectDraw7` (all 30 vtable slots):**
-  - `QueryInterface` (`IID_IUnknown`, `IID_IDirectDraw7`, and `IID_IDirect3D7`
-    when `G9XD3D.DLL` is present), `AddRef`, `Release`
-  - `SetCooperativeLevel` (`DDSCL_NORMAL` windowed, `DDSCL_EXCLUSIVE |
-    DDSCL_FULLSCREEN` fullscreen), `TestCooperativeLevel`
-  - `CreateSurface` (32-bit XRGB `DDSCAPS_PRIMARYSURFACE`, optional
-    fullscreen 1-backbuffer `DDSCAPS_FLIP | DDSCAPS_COMPLEX`,
+- **`IDirectDraw7` (all 30 vtable slots) + `IDirectDraw` (v1) / `IDirectDraw2` (v2) parity:**
+  - `QueryInterface` (`IID_IUnknown`, `IID_IDirectDraw`, `IID_IDirectDraw2`,
+    `IID_IDirectDraw7`, and `IID_IDirect3D7` when `G9XD3D.DLL` is present),
+    `AddRef`, `Release`
+  - `SetCooperativeLevel`: `DDSCL_NORMAL`, `DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN`,
+    `DDSCL_NOWINDOWCHANGES`, `DDSCL_ALLOWREBOOT`, `DDSCL_ALLOWMODEX`,
+    `DDSCL_MULTITHREADED`, `DDSCL_FPUSETUP`, `DDSCL_FPUPRESERVE` (mutually
+    exclusive), `DDSCL_SETFOCUSWINDOW`, `DDSCL_SETDEVICEWINDOW`, and
+    `DDSCL_CREATEDEVICEWINDOW`; enforces process-wide exclusive arbitration
+    (`DDERR_EXCLUSIVEMODEALREADYSET`), `DDERR_HWNDALREADYSET`, and clean
+    Alt+Enter `EXCLUSIVE <-> NORMAL` transitions.
+  - `TestCooperativeLevel`: tracks active focus, minimize/background focus loss
+    (`DDERR_NOEXCLUSIVEMODE`), peer exclusive ownership
+    (`DDERR_EXCLUSIVEMODEALREADYSET`), and windowed desktop mode changes
+    (`DDERR_WRONGMODE`).
+  - Focus loss & window lifecycle: installs a safe chained window subclass on
+    the focus window (`WM_ACTIVATEAPP`, `WM_ACTIVATE` ignoring owned dialogs,
+    `WM_SIZE`, `WM_SHOWWINDOW`, `WM_DISPLAYCHANGE`, `WM_DESTROY`,
+    `WM_NCDESTROY`) plus active polling fallback; immediately suspends G9R1
+    scanout via `g9_end()` (`G9_CLOSE`), restores any active display mode /
+    window style, marks video-memory surfaces (`PRIMARY`, `BACKBUFFER`,
+    `VIDEOMEMORY` offscreen, `ZBUFFER`) lost while preserving `SYSTEMMEMORY`
+    surfaces and managed textures, and cleanly recovers via `Restore` /
+    `RestoreAllSurfaces` (including re-uploading live bound D3D7 stage-0
+    textures on resume). Hidden windows (such as `DXGAME.EXE` probes) stay
+    hidden and defer `ChangeDisplaySettingsA`.
+  - `CreateSurface`: 32-bit XRGB `DDSCAPS_PRIMARYSURFACE`, fullscreen complex
+    flip chains with `1..3` backbuffers (`DDSCAPS_FLIP | DDSCAPS_COMPLEX`,
+    double/triple/quad buffering within the 16 MiB video-memory budget),
     `DDSCAPS_OFFSCREENPLAIN` up to `2048x2048` with optional
-    `DDSCAPS_3DDEVICE`, and `DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY` up to
-    `256x256` with no mipmaps). The two Direct3D 7 texture management flags
-    select a retained CPU copy with an upload when the texture is bound.
-    Explicit video or system memory cannot be combined with managed mode.
-  - `CreateClipper`, `GetCaps` (truthful HAL + HEL caps), `GetDisplayMode`,
-    `SetDisplayMode` (32bpp up to `1280x800`), `RestoreDisplayMode`,
-    `EnumDisplayModes`, `GetFourCCCodes`, `GetGDISurface`,
-    `GetAvailableVidMem`, `GetDeviceIdentifier`, `RestoreAllSurfaces`,
-    `FlipToGDISurface`, `Compact`
+    `DDSCAPS_3DDEVICE`, non-lockable D16 `DDSCAPS_ZBUFFER`, and
+    `DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY` (or managed) up to `256x256` with
+    optional mip chains. Use `DDSCAPS_COMPLEX | DDSCAPS_MIPMAP` with
+    `DDSCAPS_TEXTURE`. Omitting `DDSD_MIPMAPCOUNT` builds down to 1×1.
+    Each level owns the next smaller surface. Enumerating or requesting a
+    sublevel gives the caller its own reference. Managed textures retain
+    CPU memory and cannot request explicit video or system memory.
+  - `GetDisplayMode`, `SetDisplayMode` (10 authentic 32bpp modes from `320x200`
+    to `1280x800`, refresh-rate validation against `g9_timing() >> 24`,
+    `DDERR_LOCKEDSURFACES` check, optional `ChangeDisplaySettingsA` probed
+    first with `CDS_TEST | CDS_FULLSCREEN` and cleanly restored on fixed-mode
+    `VGA.DRV`/`G9PANEL.DRV`, plus saved/restored window style/rect/Z-order),
+    `RestoreDisplayMode`, `EnumDisplayModes` (`DDEDM_REFRESHRATES` + v1/v2/v7)
+  - `EnumSurfaces` (`DDENUMSURFACES_DOESEXIST` with `ALL`/`MATCH`/`NOMATCH` on
+    v1/v2/v7), `GetGDISurface` (tracks rotated GDI surface across flips on
+    v1/v2/v7), `FlipToGDISurface` (rotates GDI surface to front and suspends
+    `G9_SHOW` without losing surfaces; resumes transparently on next `Flip` or
+    D3D draw), `GetSurfaceFromDC`, `RestoreAllSurfaces`
+  - `CreateClipper`, `GetCaps` (truthful HAL + HEL caps), `GetFourCCCodes`,
+    `GetAvailableVidMem` (live accounting across vidmem surfaces + D16 Z-buffer
+    budget), `GetDeviceIdentifier`, `GetMonitorFrequency`, `GetScanLine`,
+    `GetVerticalBlankStatus`, `WaitForVerticalBlank`, `Compact`
   - Explicitly failing unsupported slots (`CreatePalette`, `DuplicateSurface`,
-    `EnumSurfaces`, `GetMonitorFrequency`, `GetScanLine`,
-    `GetVerticalBlankStatus`, `WaitForVerticalBlank`, `GetSurfaceFromDC`,
     `StartModeTest`, `EvaluateMode`).
-- **`IDirectDrawSurface7` (all 49 vtable slots):**
-  - `QueryInterface` (`IID_IUnknown`, `IID_IDirectDrawSurface7`), `AddRef`,
-    `Release`
+- **`IDirectDrawSurface7` (all 49 vtable slots) + legacy v1..v4 views:**
+  - `QueryInterface` (`IID_IUnknown`, `IDirectDrawSurface`, `IDirectDrawSurface2`,
+    `IDirectDrawSurface3`, `IDirectDrawSurface4`, `IDirectDrawSurface7`),
+    `AddRef`, `Release`
   - `Blt` (`DDBLT_COLORFILL` solid fill via `g9_blit(..., NULL, 0)`, 1:1
     rectangle copy / `SRCCOPY` via tiled `<= 256 x 256` `g9_blit`, windowed
     `IDirectDrawClipper` `ClientToScreen` translation & clipping, and
@@ -153,12 +197,27 @@ All exports use Win32 `WINAPI` (`__stdcall`) with undecorated names:
   - `Lock` / `Unlock` (full-surface and sub-rect `lpSurface` + `lPitch`;
     live `g9_read` readback on primary non-write-only lock; tiled `g9_blit` +
     `g9_present` flush on primary non-read-only unlock)
+  - `Flip` (O(1) pointer rotation across `1..3` backbuffers, NULL default and
+    explicit target override, `DDFLIP_NOVSYNC` / `DDFLIP_DONOTWAIT` /
+    `DDFLIP_INTERVAL2..4` VSync pacing via `g9_timing()`, `staging_dirty`
+    tracking to avoid unnecessary `g9_read` PIO loops when flipping backbuffers,
+    and zero-extra-blit direct `G9_SHOW` when flipping an active D3D7
+    backbuffer)
+  - `GetAttachedSurface` (walks `Primary -> Back1 -> Back2 -> ... -> Primary`
+    plus attached `DDSCAPS_ZBUFFER`), `AddAttachedSurface`,
+    `DeleteAttachedSurface` (rejects implicit backbuffers with
+    `DDERR_CANNOTDETACHSURFACE`), `EnumAttachedSurfaces` (v1..v4/v7)
+  - `IsLost` / `Restore` (rejects inactive exclusive with
+    `DDERR_NOEXCLUSIVEMODE`, rejects implicit backbuffers with
+    `DDERR_IMPLICITLYCREATED`, atomically restores the full flip chain and
+    resizes chain buffers on mid-session `SetDisplayMode` changes, returns
+    `DDERR_WRONGMODE` on mismatched D3D/Z-buffer targets)
+  - `GetDC` / `ReleaseDC` on primary, backbuffer, offscreen plain, and RGB565 /
+    XRGB / ARGB texture surfaces (holds surface busy until `ReleaseDC` and
+    resolves via `IDirectDraw7::GetSurfaceFromDC`).
   - `GetSurfaceDesc`, `GetPixelFormat`, `GetCaps`, `GetClipper`, `SetClipper`,
-    `GetDDInterface`, `GetAttachedSurface`, `Flip`, `GetBltStatus`,
-    `GetFlipStatus`, `IsLost`, `Restore`, `PageLock`, `PageUnlock`
-  - RGB565 texture locks use padded 16-bit rows. GetDC and ReleaseDC support
-    GDI uploads to RGB565 and standard XRGB or ARGB texture surfaces.
-    The DC holds the surface busy until release.
+    `GetDDInterface`, `GetBltStatus`, `GetFlipStatus`, `PageLock`, `PageUnlock`
+  - RGB565 texture locks use padded 16-bit rows.
   - Retrace status, scanline and blocking waits use the CSM timing pulse.
     Event waits are unavailable. This timing cannot certify physical refresh.
   - Explicitly failing unsupported slots (color keys,
@@ -210,6 +269,8 @@ immediately with status `0` (pass) or `1` (fail).
 
 ## Repeatable Build and Verification
 
+Default targets (preserves the 239-draw lab suite unchanged):
+
 ```sh
 make -C drivers/graphics/ddraw clean
 make -C drivers/graphics/ddraw verify
@@ -220,17 +281,78 @@ Outputs:
 - `drivers/graphics/build/libddraw.a`
 - `drivers/graphics/build/DDTEST.EXE`
 
-### Historical verification record
+Opt-in fullscreen E2E targets (excluded from default `all`/`verify` and lab zips):
 
-- **Type:** Cross-build and static PE32 / COM ABI / import / export / i486 ISA verification only (no host Win32 emulation or on-device Win9x guest run performed in this step).
-- **Glass9x base commit:** `7c1274bccf85fdd37fe1ea69e6e5f9a14993b91a`
-- **Target OS / architecture:** Windows 95 / Windows 98 SE / Windows Me (`Win32 PE32`, subsystem `4.0`, Intel `i486`)
-- **Compiler:** `i686-w64-mingw32-gcc (GCC) 16.2.0` (`-std=gnu99 -Os -march=i486 -mtune=i486 -mno-sse -mno-mmx -nostdlib`)
-- **Verified artifacts:**
-  - `../build/DDRAW.DLL` (`20,992` bytes, `sha256: d22e870dc213cb7e36260943233f4b554d92b4b31de0b8c0e480866ad14f05e6`) — imports only `G9XGPU.DLL` (`g9_begin`, `g9_blit`, `g9_end`, `g9_present`, `g9_read`), `GDI32.dll`, `KERNEL32.dll`, `USER32.dll`; exports 7 undecorated DirectDraw entry points; `.reloc` present; zero CRT imports; zero non-i486 opcodes; zero port I/O instructions.
-  - `../build/libddraw.a` (`7,252` bytes, `sha256: 4359045a5a25cfd78a4c31689256657a20a262ff5f9972b5d91bf3e7ba507172`)
-  - `../build/DDTEST.EXE` (`14,848` bytes, `sha256: db74c4f15fddee9fded76a1ad1c6872e299b87d174c1256905a5ce61865479e7`) — imports only `DDRAW.DLL` (`DirectDrawCreateEx`, `DirectDrawCreateClipper`, `DirectDrawEnumerateA`), `GDI32.dll`, `KERNEL32.dll`, `USER32.dll`; zero private calls; zero CRT imports; zero non-i486 opcodes.
-- **On-device / guest E2E step:** Copy `G9XGPU.DLL`, `DDRAW.DLL`, `DDTEST.EXE` (and optionally `G9XD3D.DLL` for the D3D7 integration check) to a disposable Win95/98SE/Me G9R1 guest image, run `DDTEST.EXE`, and verify exit code `0` with `[G9DD] PASS` and `[G9DD] done` on COM1.
+```sh
+# Win32 i486 PE32 guest E2E client emitting [G9DDFS] COM1 markers:
+make -C drivers/graphics/ddraw e2e-fullscreen
+# Output: drivers/graphics/build/DDFSTEST.EXE
+
+# Host ASan + UBSan E2E harness compiling ddraw.c directly across 11 suites:
+make -C drivers/graphics/ddraw host-e2e
+```
+
+### Opt-in Fullscreen Guest E2E Markers (`DDFSTEST.EXE`)
+
+On Windows 9x (suppressed with `/nomarkers`), `DDFSTEST.EXE` emits constant
+ASCII markers on COM1 (`0x3F8`) and exits `0` (pass) or `1` (fail) with no
+dialogs:
+
+- `[G9DDFS] start`
+- `[G9DDFS] coop pass` / `[G9DDFS] coop fail`
+- `[G9DDFS] mode pass` / `[G9DDFS] mode fail`
+- `[G9DDFS] flip pass` / `[G9DDFS] flip fail`
+- `[G9DDFS] focus pass` / `[G9DDFS] focus fail`
+- `[G9DDFS] d3d7 pass` / `[G9DDFS] d3d7 skip` / `[G9DDFS] d3d7 fail`
+- `[G9DDFS] PASS` / `[G9DDFS] FAIL`
+- `[G9DDFS] done`
+
+### Verification
+
+Use `make -C drivers/graphics extended` for i486 PE32 checks and
+`make -C drivers/graphics/ddraw host-e2e` for the instrumented host.
+Exercise the Windows path with [the extended lab run](../../../tools/win9x/lab/game-paths.md#extended-graphics-run).
+The standard suite remains available for comparison with older builds.
+
+- **Host E2E coverage (`make host-e2e`):** Verified exact `DDTEST.EXE` 13-draw
+  count, exact `DXGAME.EXE` 1-draw launcher handoff (hidden window never
+  triggers CDS or false focus loss), cooperative-level arbitration & Alt+Enter
+  transitions, CDS multi-mode vs fixed-mode fallback, triple/quad flip chain
+  rotation & override flip, `GetGDISurface` (v1/v2/v7), `FlipToGDISurface`,
+  `GetDC`/`ReleaseDC`/`GetSurfaceFromDC`, `EnumAttachedSurfaces` (v1..v4/v7) &
+  `EnumSurfaces`, focus loss via minimize / foreground switch / owned-dialog
+  preservation / chained window subclassing / `WM_DISPLAYCHANGE`, mid-session
+  `SetDisplayMode` resize, D3D7 fullscreen focus-loss recovery with automatic
+  stage-0 texture re-upload and minimized teardown, `DDSCL_SETFOCUSWINDOW` +
+  `DDSCL_CREATEDEVICEWINDOW`, quad-buffered vidmem accounting, and explicit
+  `FreeLibrary` (`DllMain`) desktop/mode cleanup with zero leaks.
+
+### Known Limitations
+
+- **Pixel formats & display modes:** 32-bit XRGB only (`320x200`..`1280x800`);
+  8-bit palettized, 16-bit, and 24-bit display modes (`IDirectDrawPalette`,
+  `DDPF_PALETTEINDEXED8`, Mode X) are not implemented and return explicit
+  DirectDraw errors.
+- **Blitter capabilities:** 1:1 `SRCCOPY` and `DDBLT_COLORFILL` only; no
+  stretch blits, source/destination color keys, alpha blits, arbitrary ROPs, or
+  hardware overlays.
+- **Legacy interfaces:** `IDirectDraw` (v1), `IDirectDraw2` (v2),
+  `IDirectDraw7`, and `IDirectDrawSurface` v1/v2/v3/v4/v7 are supported;
+  `IDirectDraw4` and `IDirectDrawGammaControl` are not implemented.
+- **Single-process exclusive arbitration:** `g_excl_dd` arbitrates multiple
+  DirectDraw objects within a process; cross-process exclusive arbitration is
+  not coordinated via shared memory.
+- **G9R1 overlay suspend semantics:** Because G9R1 currently has `G9_SHOW` and
+  `G9_CLOSE` (no separate `G9_HIDE` opcode), focus loss and `FlipToGDISurface`
+  drop the scanout overlay immediately via `g9_end()` (`G9_CLOSE`) and reopen
+  `g9_begin()` on `Restore` / `Flip` (re-uploading any bound D3D7 stage-0
+  texture).
+- **Physical mode change / panel scaling:** `DDRAW.DLL` probes
+  `ChangeDisplaySettingsA(..., CDS_TEST | CDS_FULLSCREEN)` and uses real Win9x
+  mode switches when the installed display driver supports them; on fixed-mode
+  `VGA.DRV` / `G9PANEL.DRV`, it falls back cleanly to G9R1 `G9_SHOW` scanout
+  without failing `SetDisplayMode`. Fullscreen scaling to the J516c panel
+  depends on the firmware/panel path.
 
 
 ### DirectX 7 texture placement

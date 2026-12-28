@@ -47,12 +47,20 @@ build/G9START.EXE: tools/win9x/start.c tools/j516c/identity.c tools/j516c/identi
 .PHONY: win9x-lab
 win9x-lab: win9x win9x-graphics build/G9XLAB.DRV build/G9XTEST.DRV build/LAB.EXE build/VERIFY.EXE
 
-.PHONY: win9x-graphics win9x-graphics-package
+.PHONY: win9x-graphics win9x-graphics-package win9x-graphics-extended-package
 win9x-graphics:
 	$(MAKE) -C drivers/graphics
 
 win9x-graphics-package: win9x-graphics
 	python3 -B tools/win9x/package.py --graphics
+
+win9x-graphics-extended-package:
+	$(MAKE) -C drivers/graphics extended
+	python3 -B tools/win9x/package.py --graphics-extended
+
+.PHONY: win9x-game-lab
+win9x-game-lab:
+	$(MAKE) -C drivers/graphics game-lab
 
 build/G9XLAB.DRV: tools/win9x/lab/launch.asm
 	mkdir -p build

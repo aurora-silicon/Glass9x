@@ -3,7 +3,7 @@
 @@ -1984,6 +1984,28 @@
    return TRUE;
  }
- STATIC BOOLEAN CaptureOff = FALSE;
+ STATIC BOOLEAN CaptureOff = TRUE;
 +// The SMC controller, thermal guard and EFI timer belong to the host.
 +// Guest-only reboots replace the PC, leaving all three resources live.
 +STATIC

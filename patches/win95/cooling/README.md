@@ -94,7 +94,10 @@ Given valid SoC temperature `Hot` (`BIT4`, `150..1450` deci-°C), define:
 - **Timer & clock hardening**: Preserves `PowerTimerReady` first-fire probe and
   `GetInterruptState()`; closes `PowerTimer` on `SetTimer` failure instead of
   leaking an un-armed event; refreshes `NowNs` alongside `Machine->LastPollNs`
-  after `WaitForEvent`.
+  after the guarded idle loop. Mu can spin in `WaitForEvent` without a CPU2
+  sleep provider. With a proven timer and interrupts enabled, the BSP
+  now uses `CpuSleep` between interrupts and checks both the timer event
+  and elapsed time. Unrelated interrupts cannot finish the delay early.
 
 ### 2. Reliable Return to SMC
 - Tracks `PowerSessionOpen` (set before `OP_POWER`, cleared only on
@@ -181,7 +184,7 @@ python3 -B tools/win9x/lab/cooling.py "$SERIAL" "$CONSOLE" > cooling.json
 ~~~
 
 - **Not a hardware thermal cutoff**: `PowerDelay` throttles only the x86 BSP
-  interpreter loop via UEFI `WaitForEvent`; it does not replace Apple SMC
+  interpreter loop via the UEFI timer; it does not replace Apple SMC
   thermal protection or add an independent hardware watchdog.
 - **Guest timing under heavy throttling**: At Tier 3 (10 ms) and Tier 4 (16 ms)
   the guest runs at ~28.6% / ~20.0% duty cycle (~71 Hz / ~50 Hz input poll).

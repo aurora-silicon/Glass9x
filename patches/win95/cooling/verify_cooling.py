@@ -296,19 +296,20 @@ static EFI_STATUS SimSetTimer(EFI_EVENT Ev, UINT32 Type, UINT64 TriggerTime) {{
   gSetTimerCalls++;
   if (gSetTimerFail) return EFI_DEVICE_ERROR;
   gLastTimerDelay = TriggerTime;
+  if (TriggerTime != 10000ULL) gTimerSignaled = FALSE;
   return EFI_SUCCESS;
 }}
 static EFI_STATUS SimCheckEvent(EFI_EVENT Ev) {{
   (void)Ev;
   return gTimerSignaled ? EFI_SUCCESS : EFI_NOT_READY;
 }}
-static EFI_STATUS SimWaitForEvent(UINTN Count, EFI_EVENT *List, UINTN *Idx) {{
-  (void)Count; (void)List;
+/* An unrelated IRQ halfway through the wait must not finish the delay. */
+static void CpuSleep(void) {{
+  if (!gIrqEnabled || gTimerSignaled) abort();
   gWaitCalls++;
-  *Idx = 0;
-  gNowNs += gLastTimerDelay * 100ULL;
-  gTotalSleep100Ns += gLastTimerDelay;
-  return EFI_SUCCESS;
+  gNowNs += gLastTimerDelay * 50ULL;
+  gTotalSleep100Ns += gLastTimerDelay / 2;
+  if (!(gWaitCalls & 1)) gTimerSignaled = TRUE;
 }}
 static EFI_STATUS SimCloseEvent(EFI_EVENT Ev) {{
   (void)Ev;
@@ -320,12 +321,11 @@ typedef struct {{
   EFI_STATUS (*CreateEvent)(UINT32, UINT32, void *, void *, EFI_EVENT *);
   EFI_STATUS (*SetTimer)(EFI_EVENT, UINT32, UINT64);
   EFI_STATUS (*CheckEvent)(EFI_EVENT);
-  EFI_STATUS (*WaitForEvent)(UINTN, EFI_EVENT *, UINTN *);
   EFI_STATUS (*CloseEvent)(EFI_EVENT);
 }} SIM_BS;
 
 static SIM_BS gBsImpl = {{
-  SimCreateEvent, SimSetTimer, SimCheckEvent, SimWaitForEvent, SimCloseEvent
+  SimCreateEvent, SimSetTimer, SimCheckEvent, SimCloseEvent
 }};
 static SIM_BS *gBS = &gBsImpl;
 
@@ -661,17 +661,17 @@ int main(void) {{
   AssertCond(H.PowerTimer != NULL && !H.PowerTimerReady, "timer created, awaiting first fire");
   gNowNs += 5000000ULL;
   PollLegacyPower(&H, gNowNs);
-  AssertCond(gWaitCalls == 0 && !H.PowerTimerReady, "unfired timer never calls WaitForEvent");
+  AssertCond(gWaitCalls == 0 && !H.PowerTimerReady, "unfired timer never sleeps");
 
   gTimerSignaled = TRUE;
   gIrqEnabled = FALSE;
   PollLegacyPower(&H, gNowNs);
-  AssertCond(gWaitCalls == 0, "disabled IRQs never call WaitForEvent");
+  AssertCond(gWaitCalls == 0, "disabled IRQs never sleep");
 
   gIrqEnabled = TRUE;
   UINT64 beforeWait = gNowNs;
   PollLegacyPower(&H, gNowNs);
-  AssertCond(gWaitCalls == 1 && H.PowerTimerReady, "verified timer executes WaitForEvent");
+  AssertCond(gWaitCalls == 2 && H.PowerTimerReady, "early IRQ and timer completion both observed");
   AssertCond(M.LastPollNs == beforeWait + H.PowerDelay * 100ULL, "LastPollNs refreshed on wake");
 
   /* === Scenario 5: Reliable return to SMC on EVERY path === */
@@ -689,7 +689,7 @@ int main(void) {{
   PollLegacyPower(&H, gNowNs);
   AssertCond(gEl2.OpPowerCalls == powerBefore && !gEl2.SessionOpen,
              "PollLegacyPower never re-opens SMC after |");
-  AssertCond(gWaitCalls == waitsBefore + 1, "active thermal delay still executes after |");
+  AssertCond(gWaitCalls == waitsBefore + 2, "active thermal delay still executes after |");
   CloseLegacyPower(&H);
   AssertCond(gEl2.OpCloseCalls == 1 && H.PowerTimer == NULL,
              "CloseLegacyPower is idempotent after acked close and frees timer");

@@ -204,3 +204,13 @@ patcher script must prevent or handle safely.
     with `fsync` and atomic `os.replace`, preserving file permissions.
   - Provide `--check` dry-run mode and optional `--output` mode for disposable
     build copies.
+
+## Stationary fan run on J516c
+
+A requested timer delay can burn CPU if the platform lacks Mu's CPU2
+wait callback. A timer may never have fired, an unrelated interrupt may
+wake the CPU early or IRQs may be disabled. The guest poll clock must use
+the actual wake time. Verify the real patched polling loop with an early
+wake and a timer completion and run an extended game on the board. Compare
+the measured temperature, both tachometers, application progress and release
+acknowledgement. A nonzero requested delay alone does not demonstrate idle.

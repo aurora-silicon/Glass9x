@@ -1,5 +1,7 @@
 /* Both buffers live in CPU-only reserved RAM. An optional CPU comparison
  * can veto readback, but it can never supply a displayed pixel. */
+extern void g9_hw_cpu_write(unsigned command);
+#define G9_CPU_WRITE(command) g9_hw_cpu_write(command)
 extern unsigned g9_hw_adapter(void);
 #define G9_ADAPTER_ID() g9_hw_adapter()
 extern void *g9_hw_planes(unsigned size);

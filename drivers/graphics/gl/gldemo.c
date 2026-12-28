@@ -220,13 +220,16 @@ static int verify_unsupported_and_errors(HDC hdc) {
     if (glGetError() != GL_NO_ERROR)
         return 0;
 
-    /* Stencil clear, texture matrix, and a nested primitive. */
+    /* Stencil clear and a nested primitive remain invalid operations;
+     * GL_TEXTURE matrix stack is now supported. */
     glClear(GL_STENCIL_BUFFER_BIT);
     if (glGetError() != GL_INVALID_OPERATION)
         return 0;
 
     glMatrixMode(GL_TEXTURE);
-    if (glGetError() != GL_INVALID_OPERATION)
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    if (glGetError() != GL_NO_ERROR)
         return 0;
 
     glBegin(GL_LINES);

@@ -270,3 +270,55 @@ close or timeout, and presentation interleaved with readback or commands.
 Require a nonuniform game frame to reach the callback. Recheck the ordinary
 guest comparison runs and 1280 × 800 presentation path. Keep scanout storage
 separate from the guest, uploaded textures and CPU reference.
+
+## Extended graphics run
+
+Use a private, disposable staged disk with an existing Glass9x startup
+and a matched J516c comparison build. Do this separately for 95 OSR2,
+98 SE and Me. Use a unique output and serial log for every boot.
+
+~~~sh
+make -C drivers/graphics extended
+python3 -B tools/win9x/lab/graphics_disk.py "$SEED" "$NEW_DISK" \
+  --system-lab --extended > "$PRIVATE/staged.json"
+~~~
+
+In the same guest session run the normal graphics clients in order.
+Use the lab launcher or start each process in `C:\G9X` and wait for exit.
+If launching manually, preserve separate evidence of each process exit.
+
+~~~bat
+G9XGFX.EXE
+GLDEMO.EXE
+DXDEMO.EXE
+G9PIPE.EXE
+GLTEST.EXE
+DDTEST.EXE
+DXTEST.EXE
+GLGAME.EXE
+DXGAME.EXE
+QUALITY.EXE
+G9EXT.EXE
+~~~
+
+The last process emits the three additional G9LAB start/exit pairs.
+It runs `GLGAME /compat /nofile` (80 checks), `DXGAME /compat` (including
+nonzero mip-level sampling), then `DDFSTEST` (cooperative levels, flip
+and GDI, focus and D3D7 recovery). A skipped mip chain or skipped D3D7
+recovery is a failure. The extra logic-op and write-mask paths can use
+many small draws. The comparison firmware records at most 4096 draws.
+The GPU-only game build retains the 512-draw limit. No throughput claim
+can be inferred from the number of trace records.
+
+~~~sh
+python3 -B tools/win9x/lab/graphics.py --require-gl-compat \
+  --j516c-agx compare "$SERIAL" > "$PRIVATE/graphics.json"
+python3 -B tools/win9x/lab/endurance.py --mode session --require-gpu-power-off --gpu agx-compare \
+  "$SERIAL" "$CONSOLE" > "$PRIVATE/power.json"
+~~~
+
+The power check requires the final firmware close and AGX shutdown markers.
+For a host comparison substitute `--apple-gpu-log "$HOST_LOG"` for
+`--j516c-agx compare` and keep the results separate from the hardware
+receipts. Keep raw logs and disk images private. See also
+[physical thermal qualification](endurance.md) and [game playback](timedemo.md).

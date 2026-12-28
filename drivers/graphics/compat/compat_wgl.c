@@ -14,6 +14,7 @@
 #endif
 
 #include <windows.h>
+#include <GL/gl.h>
 #include "compat_wgl_defs.h"
 
 /* Defined by sibling ../gl/g9xgl.c (not declared in MinGW <wingdi.h>). */
@@ -160,25 +161,100 @@ DWORD WINAPI wglSwapMultipleBuffers(UINT cBuffers, CONST WGLSWAP *pBuffers) {
 }
 #endif
 
+#if defined(COMPAT_NEED_wglUseFontBitmapsA) || defined(COMPAT_NEED_wglUseFontBitmapsW)
+static BOOL compat_build_font_bitmaps(HDC hdc, DWORD dwFirst, DWORD dwCount,
+                                      DWORD listBase, int is_wide) {
+    static const MAT2 id_mat = { {0, 1}, {0, 0}, {0, 0}, {0, 1} };
+    static BYTE g_glyph_raw[4096];
+    static BYTE g_glyph_flip[4096];
+    DWORD i;
+    BOOL all_ok = TRUE;
+
+    if (!hdc || !wglGetCurrentContext()) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (dwCount == 0u)
+        return TRUE;
+    if (listBase == 0u) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glPixelStorei(GL_UNPACK_SWAP_BYTES, 0);
+    glPixelStorei(GL_UNPACK_LSB_FIRST, 0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    for (i = 0u; i < dwCount; i++) {
+        GLYPHMETRICS gm;
+        DWORD ch = dwFirst + i;
+        DWORD need;
+        volatile unsigned char *p = (volatile unsigned char *)&gm;
+        unsigned k;
+        for (k = 0u; k < (unsigned)sizeof(gm); k++) p[k] = 0u;
+
+        if (is_wide && ch > 0xFFu) {
+            all_ok = FALSE;
+            continue;
+        }
+        need = GetGlyphOutlineA(hdc, (UINT)ch, GGO_BITMAP, &gm, 0u, NULL, &id_mat);
+        if (need == GDI_ERROR) {
+            all_ok = FALSE;
+            continue;
+        }
+        glNewList((GLuint)(listBase + i), GL_COMPILE);
+        if (need == 0u || gm.gmBlackBoxX == 0u || gm.gmBlackBoxY == 0u) {
+            glBitmap(0, 0, 0.0f, 0.0f,
+                     (GLfloat)gm.gmCellIncX, (GLfloat)gm.gmCellIncY, NULL);
+        } else if (need <= (DWORD)sizeof(g_glyph_raw)) {
+            DWORD got = GetGlyphOutlineA(hdc, (UINT)ch, GGO_BITMAP, &gm,
+                                         need, g_glyph_raw, &id_mat);
+            if (got != GDI_ERROR && got > 0u) {
+                DWORD row_bytes = (((DWORD)gm.gmBlackBoxX + 31u) >> 5) * 4u;
+                DWORD h = (DWORD)gm.gmBlackBoxY;
+                DWORD r, b;
+                if (row_bytes * h <= (DWORD)sizeof(g_glyph_flip)) {
+                    for (r = 0u; r < h; r++) {
+                        const BYTE *src = g_glyph_raw + (h - 1u - r) * row_bytes;
+                        BYTE *dst = g_glyph_flip + r * row_bytes;
+                        for (b = 0u; b < row_bytes; b++)
+                            dst[b] = src[b];
+                    }
+                    glBitmap((GLsizei)gm.gmBlackBoxX, (GLsizei)gm.gmBlackBoxY,
+                             (GLfloat)(-gm.gmptGlyphOrigin.x),
+                             (GLfloat)((int)h - gm.gmptGlyphOrigin.y),
+                             (GLfloat)gm.gmCellIncX, (GLfloat)gm.gmCellIncY,
+                             (const GLubyte *)g_glyph_flip);
+                } else {
+                    all_ok = FALSE;
+                }
+            } else {
+                all_ok = FALSE;
+            }
+        } else {
+            all_ok = FALSE;
+        }
+        glEndList();
+    }
+
+    glPopClientAttrib();
+    return all_ok;
+}
+#endif
+
 #ifdef COMPAT_NEED_wglUseFontBitmapsA
 BOOL WINAPI wglUseFontBitmapsA(HDC hdc, DWORD dwFirst, DWORD dwCount, DWORD listBase) {
-    (void)hdc;
-    (void)dwFirst;
-    (void)dwCount;
-    (void)listBase;
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    return compat_build_font_bitmaps(hdc, dwFirst, dwCount, listBase, 0);
 }
 #endif
 
 #ifdef COMPAT_NEED_wglUseFontBitmapsW
 BOOL WINAPI wglUseFontBitmapsW(HDC hdc, DWORD dwFirst, DWORD dwCount, DWORD listBase) {
-    (void)hdc;
-    (void)dwFirst;
-    (void)dwCount;
-    (void)listBase;
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    return compat_build_font_bitmaps(hdc, dwFirst, dwCount, listBase, 1);
 }
 #endif
 

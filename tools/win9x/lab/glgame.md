@@ -299,3 +299,48 @@ i686-w64-mingw32-gcc \
 For runtime execution on Windows 95/98/98 SE/Me, stage `GLGAME.EXE` beside the
 app-local `OPENGL32.DLL` and `G9XGPU.DLL` (never replacing
 `C:\WINDOWS\SYSTEM\OPENGL32.DLL`).
+
+---
+
+## 5. Opt-In Extended OpenGL 1.1 Compatibility Suite (`/compat`)
+
+Passing `/compat` runs an independent end-to-end verification pass for the
+expanded OpenGL 1.1 compatibility layer **without** altering the default 32-draw
+trace, default COM1 markers, or `[GLGAME] summary pass=270 fail=0` contract.
+
+### Pre-Implementation Failure Modes Covered by `/compat`
+
+- **FM-E1: Typed overload & `glRect*` math bugs**: Signed integer normalization
+  (`glColor3b`/`4s`/`4i`, `glNormal3b`/`3s`), unsigned `glColor4us`/`4ui`,
+  `glTexCoord{1,3,4}*` projective `q` divide, `glVertex4i`/`4s`, `glEdgeFlag`,
+  `glIndex*`, and `glRect{i,f,d,s}` winding/fill.
+- **FM-E2: Texture matrix, `glTexGen*`, 1D/proxy/copy textures, `GL_INTENSITY`, & `GL_DST_COLOR`**:
+  `GL_TEXTURE` matrix translation/scale, `GL_OBJECT_LINEAR`/`GL_EYE_LINEAR`/
+  `GL_SPHERE_MAP`, `GL_TEXTURE_1D` upload/sample + 2D precedence over 1D,
+  `GL_PROXY_TEXTURE_2D` valid vs oversized queries, `glCopyTexImage2D`/
+  `glCopyTexSubImage2D`/`glGetTexImage`, `GL_INTENSITY` internal format,
+  `glPrioritizeTextures`/`glAreTexturesResident`, `glBlendFunc(GL_DST_COLOR, GL_ZERO)`,
+  and post-texture hardware `GL_FOG` on textured triangles (`GL_REPLACE` and `GL_MODULATE`).
+- **FM-E3: User clip planes, `GL_COLOR_MATERIAL`, `glColorMask`, `glPolygonMode`, `glPolygonOffset`, `glLogicOp`**:
+  `glClipPlane`/`glGetClipPlane` eye-space transform & half-plane clipping,
+  `glColorMaterial` tracking and material-override ordering, Z-prepass
+  `glColorMask(0,0,0,0)` and partial-channel `glColorMask(1,0,0,1)`,
+  wireframe `glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)` honoring `glEdgeFlag`,
+  `glPolygonOffset` coplanar depth separation, and `GL_COLOR_LOGIC_OP` (`GL_XOR`/`GL_INVERT`).
+- **FM-E4: Pixel transfer, pixel maps, pixel store sub-rects, pixel zoom, `glCopyPixels`**:
+  `GL_UNPACK_ROW_LENGTH`/`SKIP_PIXELS`/`SKIP_ROWS` sub-rectangle upload,
+  `GL_PACK_ROW_LENGTH`/`SKIP_PIXELS`/`SKIP_ROWS` + `GL_FLOAT` readback,
+  `glPixelTransferf` scale/bias, `glPixelMapfv` + `GL_MAP_COLOR` channel remap,
+  `glPixelZoom` magnification/flip, and overlapping `glCopyPixels`.
+- **FM-E5: Display lists, selection, feedback, evaluators, and `GL_LINE_LOOP` arrays**:
+  `glGenLists`/`glNewList`/`glCallList`/`glCallLists`/`glListBase`/`glIsList`/
+  `glDeleteLists` (including compile-time vertex-array dereference & nesting),
+  `glSelectBuffer`/`glRenderMode(GL_SELECT)` hit records + name stack + min/max Z,
+  `glFeedbackBuffer`/`glRenderMode(GL_FEEDBACK)` tokens + `glPassThrough`,
+  `glMap1f`/`glMap2f`/`glEvalCoord*`/`glEvalMesh*` + `GL_AUTO_NORMAL`,
+  `glDrawArrays(GL_LINE_LOOP)` closing segment, and `glAccum` / stencil fail-closed checks.
+
+Expected `/compat` markers: `[GLGAME] compat_overloads ok`,
+`[GLGAME] compat_tex_fog ok`, `[GLGAME] compat_clip_mat_mask ok`,
+`[GLGAME] compat_pixels ok`, `[GLGAME] compat_dlist_eval_sf ok`,
+followed by `[GLGAME] compat summary pass=<P> fail=0` and `[GLGAME] PASS`.

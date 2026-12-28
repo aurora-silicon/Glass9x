@@ -362,6 +362,10 @@ static void game_raster_pos_4f(float x, float y, float z, float w) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_f4(G9DL_RASTER_POS4F, x, y, z, w);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -437,10 +441,16 @@ static void game_raster_pos_4f(float x, float y, float z, float w) {
     g_game.raster_color[3] = clamp01f(ctx->cur_color[3]);
 #endif
 
-    g_game.raster_texcoord[0] = ctx->cur_texcoord[0];
-    g_game.raster_texcoord[1] = ctx->cur_texcoord[1];
-    g_game.raster_texcoord[2] = ctx->cur_texcoord[2];
-    g_game.raster_texcoord[3] = ctx->cur_texcoord[3];
+    {
+        float obj[4], eye[4], tc[4];
+        obj[0] = x; obj[1] = y; obj[2] = z; obj[3] = w;
+        eye[0] = xe; eye[1] = ye; eye[2] = ze; eye[3] = we;
+        compute_vertex_texcoord(ctx, obj, eye, tc);
+        g_game.raster_texcoord[0] = tc[0];
+        g_game.raster_texcoord[1] = tc[1];
+        g_game.raster_texcoord[2] = tc[2];
+        g_game.raster_texcoord[3] = tc[3];
+    }
     g_game.raster_index = ctx->cur_index;
 }
 
@@ -720,6 +730,10 @@ void APIENTRY glLineStipple(GLint factor, GLushort pattern) {
     G9GlContext *ctx = active_ctx();
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u2(G9DL_LINE_STIPPLE, (GLuint)factor, (GLuint)pattern);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -779,7 +793,7 @@ static G9GAME_UNUSED void game_draw_stippled_line(G9GlContext *ctx,
         if (!is_finite_f(v0->u) || !is_finite_f(v0->v) ||
             !is_finite_f(v1->u) || !is_finite_f(v1->v))
             return;
-        if (!sync_gpu_texture(ctx, bound_tex(ctx))) {
+        if (!sync_level(ctx, active_tex_obj(ctx), 0u, active_tex_is_1d(ctx))) {
             set_error(ctx, GL_INVALID_OPERATION);
             return;
         }
@@ -933,10 +947,14 @@ static G9GAME_UNUSED void game_draw_stippled_line(G9GlContext *ctx,
 
 void APIENTRY glPolygonStipple(const GLubyte *mask) {
     G9GlContext *ctx = active_ctx();
-    unsigned align, stride, row;
+    unsigned stride, row, col;
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_poly_stipple(ctx, mask);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -946,22 +964,34 @@ void APIENTRY glPolygonStipple(const GLubyte *mask) {
         return;
     }
 
-    align = (unsigned)ctx->unpack_alignment;
-    stride = (4u + (align - 1u)) & ~(align - 1u);
-    for (row = 0u; row < 32u; row++) {
-        const GLubyte *src = mask + row * stride;
-        GLubyte *dst = g_game.poly_stipple + row * 4u;
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = src[3];
+    stride = px_row_stride_bytes(&ctx->unpack, 32u, 1u, 0u);
+    if (px_store_is_default(&ctx->unpack)) {
+        for (row = 0u; row < 32u; row++) {
+            const GLubyte *src = mask + row * stride;
+            GLubyte *dst = g_game.poly_stipple + row * 4u;
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = src[3];
+        }
+    } else {
+        zero_bytes(g_game.poly_stipple, 128u);
+        for (row = 0u; row < 32u; row++) {
+            const GLubyte *src = mask + ((unsigned)ctx->unpack.skip_rows + row) * stride;
+            for (col = 0u; col < 32u; col++) {
+                unsigned sc = (unsigned)ctx->unpack.skip_pixels + col;
+                unsigned bit = ctx->unpack.lsb_first ? (sc & 7u) : (7u - (sc & 7u));
+                if (((unsigned)src[sc >> 3] >> bit) & 1u)
+                    g_game.poly_stipple[row * 4u + (col >> 3)] |= (GLubyte)(0x80u >> (col & 7u));
+            }
+        }
     }
     g_game.poly_stipple_class = game_classify_poly_stipple(g_game.poly_stipple);
 }
 
 void APIENTRY glGetPolygonStipple(GLubyte *mask) {
     G9GlContext *ctx = active_ctx();
-    unsigned align, stride, row;
+    unsigned stride, row, col;
 
     if (!ctx)
         return;
@@ -974,15 +1004,29 @@ void APIENTRY glGetPolygonStipple(GLubyte *mask) {
         return;
     }
 
-    align = (unsigned)ctx->pack_alignment;
-    stride = (4u + (align - 1u)) & ~(align - 1u);
-    for (row = 0u; row < 32u; row++) {
-        const GLubyte *src = g_game.poly_stipple + row * 4u;
-        GLubyte *dst = mask + row * stride;
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = src[3];
+    stride = px_row_stride_bytes(&ctx->pack, 32u, 1u, 0u);
+    if (px_store_is_default(&ctx->pack)) {
+        for (row = 0u; row < 32u; row++) {
+            const GLubyte *src = g_game.poly_stipple + row * 4u;
+            GLubyte *dst = mask + row * stride;
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            dst[3] = src[3];
+        }
+    } else {
+        for (row = 0u; row < 32u; row++) {
+            GLubyte *dst = mask + ((unsigned)ctx->pack.skip_rows + row) * stride;
+            for (col = 0u; col < 32u; col++) {
+                unsigned dc = (unsigned)ctx->pack.skip_pixels + col;
+                unsigned bit = ctx->pack.lsb_first ? (dc & 7u) : (7u - (dc & 7u));
+                unsigned on = ((unsigned)g_game.poly_stipple[row * 4u + (col >> 3)] >> (7u - (col & 7u))) & 1u;
+                if (on)
+                    dst[dc >> 3] |= (GLubyte)(1u << bit);
+                else
+                    dst[dc >> 3] &= (GLubyte)~(1u << bit);
+            }
+        }
     }
 }
 
@@ -1296,6 +1340,10 @@ void APIENTRY glPushAttrib(GLbitfield mask) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_u1(G9DL_PUSH_ATTRIB, mask);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1424,6 +1472,10 @@ void APIENTRY glPopAttrib(void) {
 
     if (!ctx)
         return;
+    if (dlist_compiling()) {
+        dlist_rec_op0(G9DL_POP_ATTRIB);
+        if (!dlist_exec_also()) return;
+    }
     if (ctx->in_begin) {
         set_error(ctx, GL_INVALID_OPERATION);
         return;
@@ -1525,6 +1577,10 @@ void APIENTRY glPopAttrib(void) {
         if (slot >= 0) {
             G9GlTexObj *tex = &ctx->textures[slot];
             ctx->bound_tex_slot = (unsigned)slot;
+            if (slot > 0) {
+                tex->instantiated = 1;
+                tex->target_bound = GL_TEXTURE_2D;
+            }
             tex->wrap_s = e->tex_wrap_s;
             tex->wrap_t = e->tex_wrap_t;
             tex->min_filter = e->tex_min_filter;

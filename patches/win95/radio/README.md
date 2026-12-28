@@ -35,12 +35,11 @@ The default build uses the manual picker. The [optional Keychain boot profile](.
 
 ### Firmware prerequisites
 
-The lab used a staged Mu tree based on `a5c9dcd1a57a61df680bd96b765e914d1770a2ba`
-with temporary disk transport, guest restart, SMC sampling and input
-changes. A pristine checkout of that revision lacks the volatile boot
-hooks. Verify the staged tree contains `TempSave`, `PollLegacyPower`
-and the thermal timer before applying the overlay. Keep the unmodified
-Mu tree separate. The library-only command works without these hooks.
+Follow the [public Mu export recipe](../../win9x/README.md) to create
+the temporary disk transport, guest restart, SMC and input hooks from
+Mu `b74d4ae8`. Pass the exported AuroraCsm directory to `--csm`.
+The library-only command works without these hooks. Keep every wireless
+firmware package paired with the image digest in its own overlay.
 
 The optional stationary-fan change targets Aura
 `32824a70e6eefe831a92e933018c757fff834f4c`. See the

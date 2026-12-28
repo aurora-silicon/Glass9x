@@ -85,6 +85,14 @@ def build(args):
             shutil.copyfile(args.csm / name, overlay / name)
         # Apply to the copies only. A generic Mu checkout lacks the volatile boot hooks.
         subprocess.run(["git", "apply", str(HERE / "csm.patch")], cwd=overlay, check=True)
+        # Older lab exports initialized frame capture for the first 45 seconds.
+        # Never start a wireless-capable build with automatic uploads enabled.
+        host = overlay / "AuroraCsmUefiHost.c"
+        text = host.read_text().replace("STATIC BOOLEAN CaptureOff = FALSE;",
+                                        "STATIC BOOLEAN CaptureOff = TRUE;")
+        if text.count("STATIC BOOLEAN CaptureOff = TRUE;") != 1:
+            raise ValueError("unexpected capture policy in CSM")
+        host.write_text(text)
         # Keep the host SMC session and thermal timer through a guest reboot.
         subprocess.run(["git", "apply", HERE.parent / "restart-power.patch"], cwd=overlay, check=True)
         if "G9Startup(H);" not in (overlay / "AuroraCsmUefiHost.c").read_text():

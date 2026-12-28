@@ -7,3 +7,9 @@ EXPORTS
  DirectDrawEnumerateW@8
  DirectDrawEnumerateExA@12
  DirectDrawEnumerateExW@12
+ VidMemInit@20
+ VidMemFini@4
+ VidMemAlloc@12
+ VidMemFree@8
+ VidMemAmountFree@4
+ VidMemLargestFree@4
