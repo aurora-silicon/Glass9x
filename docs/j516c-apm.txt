@@ -1,0 +1,24 @@
+Glass9x APM Win95 Probe (G9XAPM.EXE)
+api: present (KERNEL32!GetSystemPowerStatus)
+config: polls=3 interval_ms=3000 g9sm_addr=0x000FD000
+
+poll 1 (t=0s):
+  win32: ret=1 ac=online(1) pct=27% flags=0x09(high|charging)
+  win32_time: life=unknown full=unknown rsv=0x00
+  g9sm: ok seq=46 valid=0x03FF pct=27% ext=1 chg=1
+  xcheck: match (ac=match pct_diff=0 chg=match)
+
+poll 2 (t=3s):
+  win32: ret=1 ac=online(1) pct=27% flags=0x09(high|charging)
+  win32_time: life=unknown full=unknown rsv=0x00
+  g9sm: ok seq=48 valid=0x03FF pct=27% ext=1 chg=1
+  xcheck: match (ac=match pct_diff=0 chg=match)
+
+poll 3 (t=6s):
+  win32: ret=1 ac=online(1) pct=27% flags=0x09(high|charging)
+  win32_time: life=unknown full=unknown rsv=0x00
+  g9sm: ok seq=52 valid=0x03FF pct=27% ext=1 chg=1
+  xcheck: match (ac=match pct_diff=0 chg=match)
+
+summary: win32_ok=3/3 win32_known=3/3 g9sm_ok=3/3 g9sm_seq_adv=yes xcheck=match
+result: PASS
