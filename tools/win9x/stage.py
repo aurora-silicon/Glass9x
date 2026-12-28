@@ -138,14 +138,21 @@ def stage(disk, args):
         if updated == original:
             return
         attr = ["mattrib", "-i", spec]
-        flags = subprocess.check_output([*attr, "::" + name]).split()[0]
+
+        def attributes():
+            # mtools can print the archive bit in a separate column from SHR.
+            fields = subprocess.check_output([*attr, "::" + name]).split()
+            check(fields and fields[-1].upper() in (b"::/MSDOS.SYS", b"::MSDOS.SYS"),
+                  "unexpected mattrib output for MSDOS.SYS")
+            return b"".join(fields[:-1])
+
+        flags = attributes()
         check(flags in (b"SHR", b"ASHR"), "unexpected MSDOS.SYS attributes")
         subprocess.run([*attr, "-s", "-h", "-r", "::" + name], check=True)
         write(name, updated, True)
         subprocess.run([*attr, "+s", "+h", "+r", "+a" if b"A" in flags else "-a",
                         "::" + name], check=True)
-        check(subprocess.check_output([*attr, "::" + name]).split()[0] == flags,
-              "MSDOS.SYS attributes changed")
+        check(attributes() == flags, "MSDOS.SYS attributes changed")
 
     with disk.open("rb") as f:
         size = layout(f)

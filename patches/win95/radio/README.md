@@ -35,7 +35,7 @@ The default build uses the manual picker. The [optional Keychain boot profile](.
 
 ## Windows 98 and Me profiles
 
-The default remains `--guest win95` with the 504 MiB disk. For [Glass9x staging](../../../tools/win9x/README.md), choose one of the following firmware builds. Use the same volatile CSM source as above. For both 98 and Me, install NASM and include the matching `roms/csm_bios.asm` and preassembled `AuroraCsmBiosRom.h` in the input CSM tree.
+The default remains `--guest win95` with the 504 MiB disk. For [Glass9x staging](../../../tools/win9x/README.md), choose one of the following firmware builds. Use the same unpublished volatile J516c CSM test source as above. The public Mu tree alone lacks the required boot hooks. For both 98 and Me, install NASM and include the matching `roms/csm_bios.asm` and preassembled `AuroraCsmBiosRom.h` in the input CSM tree.
 
 ~~~sh
 python3 -B patches/win95/radio/build.py "$GLASS" "$FIRMWARE" "$OUT/98" --csm "$CSM" --guest win98

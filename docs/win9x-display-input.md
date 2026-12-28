@@ -29,10 +29,10 @@ AuroraCsm exposes the same virtual PC chipset to all four Win9x operating system
 | **`G9XPAL.DRV`** (`drivers/palette`) | Staged for unfixed-DAC test firmware (verified) | **Opt-in only** if control boot shows blank-DAC rust/red colors in Mode `12h` | **Opt-in only** if control boot shows blank-DAC rust/red colors in Mode `12h` | **Opt-in only** if control boot shows blank-DAC rust/red colors in Mode `12h` |
 | **Input stack** | `Root\*PNP0303`, `Root\*PNP0F0E`/`*PNP0F13`; `SYSTEM.INI` `[386Enh]` | `ACPI\PNP0303`/`PNP0F13` or `Root\*`; PnP registry often omits `[386Enh] mouse=` | `ACPI\PNP0303`/`PNP0F13` or `Root\*`; PnP registry often omits `[386Enh] mouse=` | `ACPI\PNP0303`/`PNP0F13` or `Root\*`; PnP registry omits `[386Enh] mouse=` |
 | **Scroll wheel** | 3-byte PS/2 + optional `G9XSCRL.EXE` | Native `WM_MOUSEWHEEL` if IntelliMouse negotiated, else `G9XSCRL.EXE` | Native `WM_MOUSEWHEEL` if IntelliMouse negotiated, else `G9XSCRL.EXE` | Native `WM_MOUSEWHEEL` if IntelliMouse negotiated, else `G9XSCRL.EXE` |
-| **Storage driver** | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off by default | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off by default | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off by default | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; **DMA often auto-enabled (unverified)** |
+| **Storage driver** | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off by default | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off by default | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off by default | Inbox `MSHDC.INF`, `IOS`, `ESDI_506.PDR`; DMA off during the J516c test |
 | Volatile FAT16 disk | 504 MiB | 1008 MiB | 1008 MiB | 1008 MiB |
 | **`G9XIDE.COM`** (`tools/g9xide`) | Real-mode DOS / `AUTOEXEC.BAT` before `WIN.COM` | Real-mode DOS / `AUTOEXEC.BAT` before `WIN.COM` | Real-mode DOS / `AUTOEXEC.BAT` before `WIN.COM` | **External DOS boot floppy/ISO only** (Me ignores `AUTOEXEC.BAT` commands) |
-| Win32 diagnostics | OSR2 control | Untested | Tested during Setup | Tested during Setup |
+| Win32 diagnostics | OSR2 control | Untested | Passed on J516c desktop | Passed on J516c desktop |
 
 ### Key version limitations to guard against
 
@@ -71,8 +71,8 @@ C:\G9X\G9XINPT.EXE /out:C:\G9X\INPT01.TXT /timeout:120
 
 Verify the exported reports from an offline read-only checkpoint:
 
-- **`DISP01.TXT`**: Expect `RESULT=PASS`, `REASON=DISPLAY_OK`, `SAFE_MODE=0`, `CSM_VGAROM=AURORA_CSM_1234_1111`, `PNP_PCI_1234_1111=STARTED`, `PNP_DISP_INF=MSDISP (98) or MILLDISP (Me)` on 98 or `PNP_DISP_INF=MILLDISP` on Me, `TAKEOVER_CHECK=OK`, `PALETTE_CHECK=OMITTED_DEFAULT_OK`.
-  - Visually inspect the desktop: if Mode `12h` (`DISPLAY_MODE_CLASS=VGA_PLANAR_16`) shows the blank-DAC rust background and red active title bar, use the optional palette procedure on another copy on a fresh disposable copy; otherwise leave `G9XPAL.DRV` omitted.
+- **`DISP01.TXT`**: Expect `RESULT=PASS`, `REASON=DISPLAY_OK`, `SAFE_MODE=0`, `CSM_VGAROM=AURORA_CSM_1234_1111`, `PNP_PCI_1234_1111=STARTED`, `PNP_DISP_INF=MSDISP` on 98 or `PNP_DISP_INF=MILLDISP` on Me, `TAKEOVER_CHECK=OK`, `PALETTE_CHECK=OMITTED_DEFAULT_OK`.
+  - Visually inspect the desktop: if Mode `12h` (`DISPLAY_MODE_CLASS=VGA_PLANAR_16`) shows the blank-DAC rust background and red active title bar, use the optional palette procedure on a fresh disposable copy. Otherwise omit `G9XPAL.DRV`.
 - **`STOR01.TXT`**: Expect `RESULT=PASS`, `REASON=STORAGE_OK`, `SAFE_MODE=0`, `SYS_DRIVE_LBA28_SAFE=YES`, `IOS_NOIDE_FLAG=CLEAR`, `PNP_PIIX3_IDE=STARTED`, `PNP_PIIX3_INF=MSHDC`, `PNP_IDE_PORTDRV=ESDI_506`, `PNP_ESDI_STARTED >= 1`, `PNP_AHCI_2922=UNBOUND_EXPECTED` (or `ABSENT`).
   - Note `PNP_ESDI_DMA_ENABLED`: if non-zero (especially on Windows Me), record explicitly that DMA was active and test write stability separately on a disposable copy (or test with DMA disabled in Device Manager as a PIO control).
 - **`INPRB01.TXT` & `INPT01.TXT`**: Expect `RESULT=PASS` (`REASON=PROBE_OK` for `/probe`, `REASON=ALL_GESTURES_VERIFIED` for interactive), `PNP_KBD_STATE=STARTED`, `PNP_MOUSE_STATE=STARTED`, `INI_MOUSE_VXD` either `OK`, `VMOUSE_ONLY` or `PNP_OMITTED`, and `PCI_XHCI_000D=PROBLEM_28` (or `ABSENT`). Record whether input came from physical MTP or a host harness.

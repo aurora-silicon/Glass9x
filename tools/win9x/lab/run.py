@@ -90,6 +90,10 @@ def run(args):
     if args.defer:
         report["results"]["deferred"] = b"[LAB] deferred probes" in serial
         good &= report["results"]["deferred"]
+    if not args.input:
+        scan = all(f"[FIXTURE] request {op}".encode() in log for op in (4, 6))
+        report["results"]["synthetic_status_and_scan"] = scan
+        good &= scan
     if args.installed:
         checks = report["results"]
         for marker in (b"[VERIFY] explorer", b"[VERIFY] 8 MiB write and read pass",
@@ -97,6 +101,10 @@ def run(args):
                        b"[DISKTEST] done"):
             checks[marker.decode()] = marker in serial
         checks["clean_shutdown"] = b"ExitReason=1 " in log
+        with disk.open("rb") as f:
+            checks["clean_fat16"] = layout(f) == 1008
+        checks["labels"] = (b"[G9NAME] complete" in serial and
+                            b"[G9START] label update incomplete" not in serial)
         checks["probes_started"] = b"[VERIFY] launch failed" not in serial
         record = read("G9X/STORAGE.TXT", after=True).splitlines()
         for field in (b"IOS_NOIDE_FLAG=CLEAR", b"PNP_IDE_CHANNELS_STARTED=2",
@@ -112,9 +120,7 @@ def run(args):
             ready = ("[LAB] " + feature).encode() in serial
             report["results"][feature] = ready
             good &= ready
-        check_frame = all(f"[FIXTURE] request {op}".encode() in log for op in (4, 6))
-        good &= check_frame and b"[LAB] launch failed" not in serial
-        report["results"]["synthetic_status_and_scan"] = check_frame
+        good &= b"[LAB] launch failed" not in serial
     for name in outputs:
         dest = out / (name + ".TXT")
         data = read("G9X/" + dest.name, after=True)

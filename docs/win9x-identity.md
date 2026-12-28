@@ -90,4 +90,4 @@ Only allowlisted enumerators (`PCI`, `BIOS`, `ACPI`, `ROOT`, `MONITOR`) are ente
 
 ## Verification scope
 
-The [host tests](j516c-win9x.md) exercised the firmware and target checks under Windows 98 SE and Me Setup, plus label readback on the Windows 95 desktop. The tests did not reach the 98 or Me desktop. Verify Device Manager and Network Properties after the first login on J516c. Existing custom labels and unrecognized localizations must remain intact.
+The [host and J516c tests](j516c-win9x.md) reached the installed Windows 98 SE and Me desktops. Both reported label completion. Visual verification of Device Manager and Network Properties remains open. Existing custom labels and unrecognized localizations must remain intact.

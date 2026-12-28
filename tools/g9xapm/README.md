@@ -146,4 +146,4 @@ When AuroraCsm exposes the 32-byte `G9SM` telemetry block at linear `0x000FD000`
 
 ## Qualification limits
 
-The DOS probe and 95 control matched the simulated battery. The Win32 power results during 98 SE and Me Setup vary with driver initialization. Check again under Explorer and verify against a physical battery before claiming support. See the [test record](../../docs/j516c-win9x.md).
+The DOS probe and 95 control matched the simulated battery. The Win32 power results during 98 SE and Me Setup vary with driver initialization. After installation, both desktop probes passed against the J516c battery under Explorer. See the [test record](../../docs/j516c-win9x.md).

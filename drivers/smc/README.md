@@ -80,4 +80,4 @@ Use disposable disk copies with internal Mac storage inaccessible and an AuroraC
 
 ## Qualification limits
 
-The 98 SE and Me tests ran the monitor against synthetic G9SM samples. The fallback icon appeared on the 95 desktop with APM intentionally disabled. Physical temperatures, fan behavior and suspend remain untested on 98 and Me. See the [test record](../../docs/j516c-win9x.md).
+The 98 SE and Me tests ran the monitor against synthetic G9SM samples. The fallback icon appeared on the 95 desktop with APM intentionally disabled. Separate J516c runs on 98 SE and Me recorded physical temperatures and both fan speeds. Suspend and sustained thermal behavior remain untested. See the [test record](../../docs/j516c-win9x.md).

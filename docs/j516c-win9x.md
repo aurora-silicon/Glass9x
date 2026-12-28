@@ -16,16 +16,20 @@ On 2026-12-28 the installed English retail editions reached Explorer on a physic
 | Onboard association before guest entry, DHCP ACK and scan results | Pass | Pass |
 | Guest uploads / transfer errors | 0 / 0 | 0 / 0 |
 
-These tests used Aura `32824a70` and the experimental volatile AuroraCsm configuration based on Mu `a5c9dcd1` with the J516c Windows 95 bring-up changes, radio integration, auto-join and the [98/Me BIOS overlays](../patches/win95/radio/README.md). Each run used one x86 CPU, 768 MiB RAM and its own 1008 MiB RAM-backed disk. All five internal storage options were off. Each boot read one transient profile. No joined guest image or screen was captured.
+The overlays require an unpublished volatile J516c test tree. They cannot be applied directly to the stock Mu revision. These tests used Aura `32824a70` and the experimental volatile AuroraCsm configuration based on Mu `a5c9dcd1` with the J516c Windows 95 bring-up changes, radio integration, auto-join and the [98/Me BIOS overlays](../patches/win95/radio/README.md). Each run used one x86 CPU, 768 MiB RAM and its own 1008 MiB RAM-backed disk. All five internal storage options were off. Each boot read one transient profile. No joined guest image or screen was captured.
 
-For each system, stage the matching retail installation on a clean clone. Start the [installed desktop replay](../tools/win9x/README.md#installed-desktop-and-ide-replay) probes at login. Verify the serial markers for Explorer, both channels, one ESDI disk, storage, input, display, battery and the 8 MiB data comparison. Check the radio link before guest entry, followed by a DHCP ACK and a completed scan. For the independent host replay, use the corresponding patched ROM with synthetic services and shut down normally. Both host runs passed all 19 checks. IOS no longer reported unit 02 using real-mode drivers. The post-shutdown hashes matched the reference below.
+For each system, stage the matching retail installation on a clean clone. Start the [installed desktop replay](../tools/win9x/README.md#installed-desktop-and-ide-replay) probes at login. Verify the serial markers for Explorer, both channels, one ESDI disk, storage, input, display, battery and the 8 MiB data comparison. Check the radio link before guest entry, followed by a DHCP ACK and a completed scan. For the independent host replay, use the corresponding patched ROM with synthetic services and shut down normally. Both initial host runs passed all 19 checks. IOS no longer reported unit 02 using real-mode drivers. The post-shutdown hashes matched the reference below.
+
+We repeated installed staging with `--vga-palette` on disposable FAT16 copies of both editions without `Logo=0`. With the archive bit set, mtools printed `A  SHR` in separate columns and the original staging command rejected the disk. The corrected command preserved both valid attribute bytes (`0x27` and `0x07`) and rejected copies missing the system bit. The source hashes stayed unchanged.
+
+We booted both archive-bit outputs on the host and shut down through Windows. Each passed all 22 checks, including clean matching FAT16 copies, completed hardware labels, and synthetic radio status and scan requests. Both 8 MiB file hashes matched the reference. This rerun changed only host tools and documentation. The J516c results above use the original disks.
 
 On 98 SE the optional supervised boost accelerated both fans. On Me the SMC retained control and the boost disarmed. The fans initially reported zero and later exceeded 1300 RPM each. The guest kept running after the firmware enabled thermal delays. This does not establish sustained cooling under load.
 
 ## Earlier installed retail desktops on the host
 
 
-Use the [staging workflow](../tools/win9x/README.md) and the same host configuration below. Each desktop ran with its own inbox drivers, the guarded VGA palette repair and a 32 MiB VCache limit. The installed tests used the Glass9x sources based on `16a3066` with the staging and startup changes in this revision. The guest package SHA-256 was `00098ff77bf5caf106d493193646f6b7273d206e876fc8878da88ec3734c8804`.
+Use the [staging workflow](../tools/win9x/README.md) and the same host configuration below. Each desktop ran with its own inbox drivers, the guarded VGA palette repair and a 32 MiB VCache limit. The guest package SHA-256 was `00098ff77bf5caf106d493193646f6b7273d206e876fc8878da88ec3734c8804`.
 
 | Check | Windows 98 SE 4.10.2222 | Windows Me 4.90.3000 |
 | --- | --- | --- |
