@@ -565,12 +565,13 @@ static void AppendG9smLine(StrBuf *sb, const G9smSample *g9, int guard_state) {
     BufCrlf(sb);
 }
 
-static void AppendOsLine(StrBuf *sb) {
+static void AppendOsLine(StrBuf *sb, int *masks_full_charge) {
     OSVERSIONINFOA osvi;
     DWORD build;
     const char *tag = "other";
 
     ZeroBytes(&osvi, (DWORD)sizeof(osvi));
+    *masks_full_charge = 0;
     osvi.dwOSVersionInfoSize = (DWORD)sizeof(osvi);
     BufStr(sb, "os: ");
     if (!GetVersionExA(&osvi)) {
@@ -581,6 +582,9 @@ static void AppendOsLine(StrBuf *sb) {
 
     if (osvi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) {
         build = osvi.dwBuildNumber & 0xFFFFu;
+        *masks_full_charge = osvi.dwMajorVersion == 4u &&
+            ((osvi.dwMinorVersion == 10u && build == 2222u) ||
+             (osvi.dwMinorVersion == 90u && build == 3000u));
         if (osvi.dwMajorVersion == 4u && osvi.dwMinorVersion == 0u) {
             tag = "win95";
         } else if (osvi.dwMajorVersion == 4u && osvi.dwMinorVersion == 10u) {
@@ -622,7 +626,7 @@ static void AppendShellLine(StrBuf *sb) {
 
 static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
                             int win32_known, const G9xPowerStatus *sps,
-                            const G9smSample *g9) {
+                            const G9smSample *g9, int masks_full_charge) {
     int ac_c = CMP_NA, pct_c = CMP_NA, chg_c = CMP_NA, batt_c = CMP_NA;
     int win32_no_batt;
     int pct_diff = 0;
@@ -662,6 +666,12 @@ static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
     if (!win32_no_batt && sps->battery_flag != 0xFFu && g9->chg_state == 1) {
         BYTE wchg = (sps->battery_flag & 0x08u) ? 1u : 0u;
         chg_c = (wchg == g9->charging) ? CMP_MATCH : CMP_MISMATCH;
+        /* At 100% on AC, 98 SE and Me can return only HIGH even when
+         * APM supplies HIGH | CHARGING. Keep the raw readings above. */
+        if (masks_full_charge && ac_c == CMP_MATCH && sps->ac_line_status == 1u &&
+            pct_c == CMP_MATCH && sps->battery_life_percent == 100u &&
+            sps->battery_flag == 0x01u && g9->charging == 1u)
+            chg_c = CMP_NEAR;
     }
 
     if (ac_c == CMP_NA && pct_c == CMP_NA && chg_c == CMP_NA && batt_c == CMP_NA) {
@@ -677,7 +687,7 @@ static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
     } else if (g9->batt_state == 1 && pct_c == CMP_NA && chg_c == CMP_NA) {
         overall = CMP_PARTIAL;
         BufStr(sb, "partial");
-    } else if (pct_c == CMP_NEAR) {
+    } else if (pct_c == CMP_NEAR || chg_c == CMP_NEAR) {
         overall = CMP_NEAR;
         BufStr(sb, "near");
     } else {
@@ -691,7 +701,8 @@ static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
     if (pct_c == CMP_NA) BufStr(sb, "na");
     else                 BufSignedDelta(sb, pct_diff);
     BufStr(sb, " chg=");
-    BufStr(sb, (chg_c == CMP_MATCH) ? "match" : ((chg_c == CMP_MISMATCH) ? "mismatch" : "na"));
+    BufStr(sb, chg_c == CMP_NEAR ? "full" : chg_c == CMP_MATCH ? "match" :
+               chg_c == CMP_MISMATCH ? "mismatch" : "na");
     if (batt_c == CMP_MISMATCH) BufStr(sb, " batt=no_battery");
     BufCh(sb, ')');
     BufCrlf(sb);
@@ -759,6 +770,7 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
         GetSystemPowerStatusFn fn;
     } api_ptr;
     int api_present = 0;
+    int masks_full_charge;
     DWORD api_err = 0u;
     DWORD t0, p;
     DWORD win32_ok_polls = 0u;
@@ -801,7 +813,7 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
 
     BufStr(&sb, "Glass9x APM Win9x Probe (G9XAPM.EXE)");
     BufCrlf(&sb);
-    AppendOsLine(&sb);
+    AppendOsLine(&sb, &masks_full_charge);
     AppendShellLine(&sb);
     if (api_present) {
         BufStr(&sb, "api: present (KERNEL32!GetSystemPowerStatus)");
@@ -940,7 +952,8 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
         }
 
         AppendG9smLine(&sb, &g9, guard_state);
-        xc = AppendXcheckLine(&sb, api_present, win32_ok, win32_known, &sps, &g9);
+        xc = AppendXcheckLine(&sb, api_present, win32_ok, win32_known, &sps, &g9,
+                              masks_full_charge);
         if (xc != CMP_NA) {
             xc_any = 1;
             if (xc == CMP_MISMATCH)     xc_mismatch = 1;
