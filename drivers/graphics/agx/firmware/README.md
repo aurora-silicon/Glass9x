@@ -128,3 +128,17 @@ the bound texture. Use comparison mode to exercise transitions.
 `[G9UPLOAD]` records cumulative target and texture upload bytes avoided for the
 logged draw prefix. These counters measure upload traffic only. They
 cannot establish rendering throughput or game frame rate.
+
+### Readback after retirement
+
+The ARM64 backend copies only spans that a completed draw could have
+modified. Rectangles use their validated extent. Triangles use inclusive
+edge tests at pixel centers so the copy also covers shared edges. Small
+surfaces and uncertain bounds take the full-copy path. A depth test alone
+does not dirty depth. Only a depth write copies depth back.
+
+The comparison profile checks every active GPU word against the independent
+rasterizer, runs the same span copy and checks the resulting CPU planes
+before recording a match. It retains its full readback. Desktop palette
+expansion always uses full readback. The optimized path changes no GPU
+dispatch, resource ownership, shader, or synchronization rules.

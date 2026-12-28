@@ -381,6 +381,37 @@ def parse_console(data: bytes) -> dict:
     }
 
 
+def verified_cooldown_poll(
+    samples: list[PowerSample], idx: int, episode: int,
+    exits: list[ConsoleEvent], restart_offsets: list[int], min_times: list[float],
+) -> bool:
+    """Recognize the release poll between confirmed boost and automatic mode."""
+    if idx < 2 or not 1 <= episode <= len(exits):
+        return False
+    boost, transition, auto = samples[idx - 2:idx + 1]
+    # Aura reads modes before boost_step(). On an explicit cooldown release
+    # that read is still manual, but the boost flag has already cleared.
+    # The next poll can already be warm again. A missing policy alone says
+    # nothing about ownership, so require both tachometers and Aura's ack.
+    if not (
+        boost.mask & 8 and boost.fan == 2 and boost.hot_valid and boost.hot <= 650
+        and transition.mask == 0x3F7 and transition.fan == 0
+        and transition.hot_valid and transition.hot <= 650
+        and 0 < transition.max0 <= 8000 and 0 < transition.max1 <= 8000
+        and transition.rpm0 * 10 >= transition.max0 * 8
+        and transition.rpm1 * 10 >= transition.max1 * 8
+        and auto.seq == transition.seq + 2
+        and not any(boost.offset < off <= auto.offset for off in restart_offsets)
+    ):
+        return False
+    event = exits[episode - 1]
+    return (
+        event.kind == "release_verified" and event.ts is not None
+        and event.ts >= min_times[idx - 1]
+        and all(e.kind == "release_verified" for e in exits[:episode - 1])
+    )
+
+
 def verify_capture(
     serial_bytes: bytes,
     console_bytes: bytes,
@@ -659,6 +690,7 @@ def verify_capture(
     midrun_hot_takeovers = 0
     cooldown_candidates = 0
     takeover_seqs: list[int] = []
+    fan_exits = [e for e in console_events if e.kind in ("release_verified", "controller_takeover")]
 
     prev_guard = 0
     prev_seq: int | None = None
@@ -824,7 +856,11 @@ def verify_capture(
                 if cool_streak_start_t is not None
                 else (t_cur - prev_t)
             )
-            if s.hot_valid and s.hot <= 650 and (cool_span >= 16.0 or s.seq >= 180):
+            if (s.hot_valid and s.hot <= 650 and (cool_span >= 16.0 or s.seq >= 180)) or (
+                s.hot_valid and verified_cooldown_poll(
+                    samples, idx, boost_episodes, fan_exits, restart_offsets, seq_min_times
+                )
+            ):
                 cooldown_candidates += 1
             else:
                 midrun_hot_takeovers += 1

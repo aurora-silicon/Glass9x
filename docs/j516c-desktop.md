@@ -478,3 +478,87 @@ blocks. No Wi-Fi session was exported.
 | --- | --- |
 | Glass9x-G9R1-Lab-Extended.zip | `1dc732808ab3e9bdef85ebadfc4ff22e4660ba4c5e43223ae6620d97bbfd91ff` |
 | Glass9x-G9R1-Lab.zip | `3dcb69685f74d42af4d47905e7cc59fd0a2848242fce1a45968e27aab0106d48` |
+
+### Game launch checks on the extended build
+
+[The game lab](../tools/win9x/lab/timedemo.md) builds separate launchers
+and a diagnostic transport. It requires local game files. The instrumented
+transport counts successful DIB submissions, including menus and loading
+screens. Neither these observations nor the AGX draw count measure FPS.
+
+| Application | Host lab observation | J516c observation |
+| --- | --- | --- |
+| GLQuake | 95 OSR2 drew a demo scene, at least 320 presents | An earlier 95 build ran for 628 seconds with 512 logged retirements and no recorded GPU faults. The peak was 87.9 °C. |
+| Quake II test | 95 OSR2 played demo1. Removing the adapter reproduced the local UDP socket error. | 95 OSR2 logged 32 window presentations and a prefix of 512 AGX retirements with internal DHCP. Startup needed no input or external network. No GPU error was recorded. |
+| Unreal Tournament demo 348 | The Entry menu rendered on 95 OSR2 and 98 SE | On 95 OSR2 the median host-observed interval between DIB submissions fell from 7.022 s to 0.742 s in the Entry menu. Both runs logged 512 AGX retirements without a reported GPU error. |
+
+#### Quake II startup and game performance
+
+On the earlier offline firmware, Windows 95 had no PCnet adapter for its
+TCP/IP binding. The test release opens a UDP socket even for local demo
+playback. The log stopped growing at 461 bytes on the J516c, with no draw
+and a modal error. Removing the adapter in the host lab reproduced
+`UDP_OpenSocket: socket:` at 466 bytes. The five-byte difference comes
+from the renderer names. The game had already initialized OpenGL. Disabling
+CD audio alone left the problem unchanged.
+
+The [offline games profile](../patches/win9x/README.md) keeps PCnet and
+serves DHCP entirely in memory. A disconnected adapter alone reached 16
+presentations after dismissing the DHCP prompt. With internal DHCP, the
+same machine launched unattended. The launcher detects missing UDP
+support before starting the game. Both profiles kept Wi-Fi and physical
+storage disabled. Neither received a host network, a password or a boot
+file. The verified launch covers the test release and local demo only.
+
+The Unreal Tournament comparison used the same 640 × 480 window, 32-bit
+800 × 600 desktop, Entry map, launcher and renderer. The only changed file
+in the guest manifest was the diagnostic transport DLL. Updated firmware
+batches [G9R1 transfers](../drivers/graphics/performance.md) and limits
+[GPU readback](../drivers/graphics/agx/firmware/README.md) to potentially
+modified spans. The figures combine these changes. They compare one run
+per build using the [13 intervals from swap 3 through 16](../tools/win9x/lab/timedemo.md#measuring-host-observed-intervals).
+The first 512 draw records in both runs had identical dimensions, flags
+and texel counts. Their aggregate submit-to-completion times were 300.05 ms
+and 299.56 ms respectively. This timer excludes presenting and copying
+the image. No screen capture was taken. This remains slow for play. The
+tutorial and Morpheus maps previously failed during asset loading and
+remain unqualified.
+No timedemo score or full game compatibility is claimed.
+
+#### Bulk transfer and readback verification
+
+The December 28 performance build used the same Mu revision and the
+same five driver DLLs on all three editions. Each passed the host suite
+and the physical J516c comparison boot. In comparison mode the firmware
+also checks the optimized copies against the reference surface. The guest
+checks a 1280 × 800 readback across 1,000 pages. The old scalar firmware
+path passed a separate Windows 95 OSR2 host run.
+
+| J516c guest | Matched draws | Color checks | Depth checks | Peak sensor |
+| --- | ---: | ---: | ---: | ---: |
+| Windows 95 OSR2 4.00.1111 | 2,239 | 162,982,912 | 3,798,016 | 81.2 °C |
+| Windows 98 SE 4.10.2222 | 2,239 | 162,982,912 | 3,798,016 | 85.4 °C |
+| Windows Me 4.90.3000 | 2,239 | 162,982,912 | 3,798,016 | 87.6 °C |
+
+All three short sessions acknowledged power close and AGX shutdown.
+The Me capture includes a verified cooldown release before a later SMC
+takeover. The [session verifier](../tools/win9x/lab/endurance.md) checks
+the release poll against the Aura console. No cooling policy changed.
+Only Windows 95 OSR2 ran Quake II and UT Entry on this hardware.
+
+The following SHA-256 values identify the rebuilt lab archives. The game
+launcher and diagnostic transport DLL stay outside both packages.
+
+| Package | SHA-256 |
+| --- | --- |
+| Glass9x-G9R1-Lab-Extended.zip | `24471a6bfa1a0fbeaacffc4fb6b77749fc83340addf5fc26231d1fe87fe74ab2` |
+| Glass9x-G9R1-Lab.zip | `280fd7616d1b42f8ec51dfaab09825166c6c323944da1edd30dd05a2b29e1b6f` |
+
+#### Remaining benchmark limitations
+
+3DMark99 MAX still requires legacy DirectDraw 4 and Direct3D 3 interfaces.
+The 98 SE loader can resolve the six [video memory exports](../drivers/graphics/ddraw/vidmem.md)
+used by DirectSound. Its initialization still failed with error 1114 under
+DDHELP, blocking 3DMark2000 before rendering. The control using the
+original 98 SE DirectDraw loaded DirectSound and then encountered the
+DirectX 7 requirement.

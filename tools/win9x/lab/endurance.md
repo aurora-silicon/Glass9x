@@ -177,6 +177,16 @@ explicitly checked fail-closed before producing a `PASS` verdict.
   (for mid-run hot exit from `fan=2` to `fan=1`).
   - *Detection*: Match every boost episode's exit path between serial telemetry
     and Aura `console.log` event counts.
+  - **Cooldown between samples**. Aura reads the fan modes before
+    `boost_step()` releases the fans. The release poll can report
+    `mask=3F7 fan=0` with both fans still at speed, followed two seconds
+    later by a warmer automatic sample. Using only the latter temperature
+    mislabels an explicit release as a controller takeover. Require a
+    preceding cool boost, valid cool telemetry and tachometers at release,
+    the next automatic poll and a timestamped verified release for that
+    episode. A missing, reordered or unconfirmed release, an intervening
+    restart, a hot transition or a later boost after a real takeover must
+    still fail. Replay altered copies separately from the original captures.
 - **FM-18: Reacquisition after SMC takeover (including across warm restart)**:
   After `HV: CSM fan boost ended by SMC`, `fan=2` reappears later in the same
   boot or in Boot 2 after a guest-only restart.

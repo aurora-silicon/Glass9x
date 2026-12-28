@@ -4,13 +4,12 @@ This document records the failure modes, invariants, client-side transport
 optimizations, isolated PE32/E2E verification evidence, expected guest impact,
 and limitations for `drivers/graphics/g9xgpu.c`.
 
-## Scope and Invariants
+## Original client cache work and invariants
 
-- **Owned files**: `drivers/graphics/g9xgpu.c` and `drivers/graphics/performance.md`.
-  `drivers/graphics/g9xgpu.h` and `drivers/graphics/g9xgpu.def` are unchanged
-  (additive-only policy: zero ABI, symbol, or Win32 import changes).
-- **No protocol or firmware changes**: `protocol.h`, `state.h`, `raster.h`,
-  `render.h`, `agx/firmware/*`, and the GL/D3D/DDraw frontends are untouched.
+The original client cache measurements below predate the optional
+[bulk transfer path](#bulk-transfers-on-the-one-vcpu-desktop). The public
+DLL exports and G9R1 draw layouts stay unchanged.
+
 - **No draw combining or trace alteration**: every `g9_triangle`, `g9_triangle_ex`,
   `g9_triangle_fx`, and `g9_blit` submits its exact G9R1 draw/rect command, so
   `[G9AGX]` draw counts, sequence tags, flags, texel counts, and pixel/depth
@@ -33,8 +32,8 @@ machine:
    last-texel atlas edits at `512 * 256 - 1`, or XOR/sum-preserving pair edits)
    would be missed by pointer or checksum keys.
    *Mitigation*: Compare all `w * h` 32-bit words against a private copy
-   (`tex_cache`); stream and update `tex_cache` in one pass (`px = argb[i]`)
-   so the shadow copy always matches the transmitted stream word-for-word.
+   (`tex_cache`). On a cache miss, snapshot the texels and send that exact
+   snapshot. If memory is unavailable, send the source and invalidate the cache.
 2. **FM2 — Dimension transposition with equal texel count**:
    `64 x 32` vs `32 x 64` share `2048` words but differ in `s->tw`/`s->th`.
    *Mitigation*: Require exact `tex_w == w && tex_h == h`.
@@ -108,7 +107,7 @@ machine:
     *Mitigation*: Reset `tex_bound = 0` only on `g9_begin()`/`g9_end()`, set
     `tex_bound = 1` on successful `G9_BIND`.
 15. **FM15 — Win9x demand-paged FIFO safety and `-nostdlib` i486 codegen**:
-    `get(G9_DATA)` must complete into a register before storing to `present_buf[i]`,
+    On legacy firmware `get(G9_DATA)` completes into a register before storing to `present_buf[i]`,
     and loops must emit zero CRT libcalls and zero post-i486 instructions.
     *Mitigation*: Preserve `"memory"` barriers on `inl`/`outl`, keep read/store
     separation, and audit `objdump -p` / `objdump -d` on the compiled PE32 DLL.
@@ -116,7 +115,7 @@ machine:
     Uniform dark clears (`!(clear_color & 0x00808080u)`) presented to a 4-bit
     VGA screen DC must match the exact 4×4 Bayer threshold pattern; bright clears
     (`clear_color & 0x00808080u`) must preserve the full 32-bit word unchanged.
-    *Mitigation*: Share `dither4_dark()` across uniform, in-place, and streaming
+    *Mitigation*: Share `dither4_dark()` across uniform and in-place
     4-bit VGA paths and compare every output DIB pixel bit-for-bit against baseline.
 17. **FM17 — Distinct caller pointers with identical texels & mid-buffer 1-bit edit**:
     Two distinct caller buffers with identical texels safely hit; flipping 1 LSB
@@ -148,8 +147,8 @@ machine:
      75 (`320 x 240`) to 300 (`640 x 480`) Win9x demand-zero page faults per frame.
    - Reuses `present_buf` in `0` PIOs when unchanged since the prior matching
      `g9_present`, fills uniform-cleared frames in RAM in `0` PIOs, converts
-     `PRESENT_RAW -> PRESENT_DITHER4` in-place without re-reading, and fuses
-     4-bit VGA Bayer thresholding into a single readback pass (skipping the helper
+     `PRESENT_RAW -> PRESENT_DITHER4` in-place without re-reading, and applies
+     4-bit VGA Bayer thresholding in place after reading the raw pixels (skipping the helper
      call on bright pixels with `value & 0x00808080u`).
 4. **Redundant full-surface clear elision (`g9_clear`, `g9_depth_clear`)**:
    - Tracks uniform opaque color clears and uniform 16-bit depth (initialized to
@@ -243,7 +242,7 @@ static state):
 - **Workload boundaries**:
   - Workloads that alternate between two *different* textures on every draw call
     still incur full `G9_UPLOAD + G9_BIND` because G9R1 has one bound texture
-    slot (`s->planes->texture`) and protocol changes are out of scope.
+    slot (`s->planes->texture`).
   - Exclusive fullscreen games that submit unique draws with zero `Lock()`
     readbacks and unique textures on every `SetTexture()` see gains mainly from
     redundant clear elision, pre-upload validation, and tighter i486 packet
@@ -254,3 +253,35 @@ static state):
     called; `300 KiB` at `320x240`, `1.2 MiB` at `640x480`) plus up to
     `w * h * 4` bytes (only if `g9_texture()` is called; max `512 KiB`), all
     released on `g9_end()`.
+
+## Bulk transfers on the one-vCPU desktop
+
+After a successful OPEN, the client sends the empty command
+`G9_QUERY_STREAM` (13). Only a `G9_STREAM_V1` response authorizes
+`rep insl` and `rep outsl`. Firmware created without the CPU overlay
+rejects the command and the client continues with scalar I/O. A fresh
+OPEN always negotiates again. The packet format and number of words
+on the wire stay the same. Only the interpreter batches transfers.
+
+The desktop builder and the host lab pass the matching AuroraCsmCpu.c
+to `overlay.py --stream-cpu`. G9R1 remains a port interface. Windows
+supplies no host address, and the implementation has no access to a
+different device's FIFO. The diagnostic DLL emits `[G9STREAM] enabled`
+on its first successful window presentation when the capability was
+negotiated. The shipping DLL emits no trace.
+
+Failure cases and checks follow.
+
+- Old firmware can consume a FIFO word before a guest page fault. Require the
+  stream capability after OPEN and keep scalar I/O on unknown implementations.
+  INS must restore the failed word, OUTS must read successfully before sending.
+- A string can cross a page, segment, packet, image or CPU scheduling boundary.
+  Only copy complete dwords within a warm, permitted RAM page and the current
+  payload. Fall back to the CPU for cold pages, code writes, non-RAM, reverse
+  direction, unaligned buffers, unexpected modes and packet tails.
+- A blit can have row padding. The bound texture, the upload scratch plane and
+  the DIB must remain independent. Never stream padding or quantize live color.
+- Compare the same sealed guest on the legacy and updated hosts. Exercise
+  windowed presents, strided blits, readbacks, depth, texture changes and
+  texture reuse on 95, 98 SE and Me. Compare AGX output in verification mode
+  and measure successive windowed DIB completions in GPU-only mode separately.

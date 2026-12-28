@@ -42,7 +42,8 @@ def compose(args):
     out.mkdir(mode=0o700)
     run(WIN95 / "radio/build.py", args.glass, args.radio, out / "wireless",
         "--guest", args.guest, "--target", "j516c", "--csm", csm, "--autojoin")
-    run(GRAPHICS / "overlay.py", out / "wireless/overlay", out / "graphics")
+    run(GRAPHICS / "overlay.py", out / "wireless/overlay", out / "graphics",
+        "--stream-cpu", csm / "AuroraCsmCpu.c")
     run(GRAPHICS / "agx/firmware/attach.py", out / "graphics", args.gpu, out / "agx",
         *(["--compare"] if args.compare else []))
     host = out / "agx/AuroraCsmUefiHost.c"
@@ -55,6 +56,20 @@ def compose(args):
     if args.offline:
         text = replace(text, "  G9Startup(H);\n  G9BootJoin(H);",
                        "  (VOID)G9Startup;\n  (VOID)G9BootJoin;")
+        if args.offline_pcnet:
+            # The Win95 TCP/IP provider needs its bound adapter even for local
+            # sockets. Expose the same PCI function with no external transport.
+            anchor = "  Ops.HwMmuVecPage    = H->HwMmuVecPage;"
+            text = replace(text, anchor, """  // Use Mu's in-memory lab network for DHCP. No boot file, PXE,
+  // radio, SNP or host network forwarding. GetOps replaces every callback
+  // and sets its own context (never pass that context to UefiGetTicksNs).
+  STATIC CSM_PXE_TEST_SERVER OfflineNetwork;
+  CsmPxeTestServerInit(&OfflineNetwork, "", NULL, 0);
+  CsmPxeTestServerGetOps(&OfflineNetwork, &Ops.Net);
+  Ops.UsePcnet = 1;
+  Ops.DisableNic = 0;
+  Ops.DisablePxe = 1;
+""" + anchor)
     host.write_text(text)
     with (out / "panel.json").open("x") as report:
         run(PANEL / "build.py", args.glass, out / "agx", out / "overlay",
@@ -70,4 +85,9 @@ if __name__ == "__main__":
     p.add_argument("--guest", required=True, choices=("win95", "win98", "winme"))
     p.add_argument("--compare", action="store_true", help="check AGX output against the reference")
     p.add_argument("--offline", action="store_true", help="omit radio startup and Keychain handoff")
-    compose(p.parse_args())
+    p.add_argument("--offline-pcnet", action="store_true",
+                   help="use only the in-memory PCnet lab network for local Winsock and DHCP")
+    args = p.parse_args()
+    if args.offline_pcnet and not args.offline:
+        p.error("--offline-pcnet requires --offline")
+    compose(args)

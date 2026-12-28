@@ -46,6 +46,7 @@ EXPECTED_LOCAL_FILES = frozenset(
         "firmware/draw.h",
         "firmware/host.inc",
         "firmware/platform.c",
+        "firmware/readback.h",
         "dispatch/FAILURE-MODES.md",
         "dispatch/g9_dispatch.c",
         "dispatch/g9_dispatch.h",

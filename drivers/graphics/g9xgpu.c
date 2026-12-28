@@ -17,6 +17,7 @@ static HANDLE owner;
 static unsigned width, height;
 static DWORD thread;
 static int host_known;
+static int stream;
 
 /* Client mirrors of host G9Surface state, valid only while current(). */
 static unsigned read_cursor = ~0u;
@@ -40,6 +41,25 @@ static unsigned get(WORD port) {
 
 static void put(WORD port, unsigned val) {
     __asm__ __volatile__("outl %%eax,%%dx" : : "a"(val), "d"(port) : "memory");
+}
+
+static void send_words(const unsigned *src, unsigned count) {
+    if (stream) {
+        __asm__ volatile("cld; rep outsl" : "+S"(src), "+c"(count)
+                          : "d"((WORD)G9_DATA) : "cc", "memory");
+    } else {
+        for (unsigned i = 0; i < count; ++i) put(G9_DATA, src[i]);
+    }
+}
+
+static void read_words(unsigned *dst, unsigned count) {
+    if (stream) {
+        __asm__ volatile("cld; rep insl" : "+D"(dst), "+c"(count)
+                          : "d"((WORD)G9_DATA) : "cc", "memory");
+    } else {
+        /* Older INS can lose one FIFO word on a faulting destination. */
+        for (unsigned i = 0; i < count; ++i) dst[i] = get(G9_DATA);
+    }
 }
 
 static void invalidate_caches(void) {
@@ -113,6 +133,9 @@ int g9_begin(unsigned w, unsigned h) {
         CloseHandle(mutex);
         return 0;
     }
+    /* A legacy doorbell rejects this empty command without touching the surface. */
+    put(G9_BASE, G9_QUERY_STREAM);
+    stream = get(G9_STATUS) == G9_STREAM_V1;
     owner = mutex;
     thread = GetCurrentThreadId();
     width = w;
@@ -143,6 +166,7 @@ void g9_end(void) {
         }
         invalidate_caches();
         tex_bound = 0;
+        stream = 0;
         owner = NULL;
         width = height = thread = 0;
     }
@@ -239,12 +263,11 @@ static int upload(unsigned w, unsigned h, const unsigned *src, unsigned pitch) {
     put(G9_DATA,h);
     if (!submit(G9_UPLOAD)) return 0;
     if (pitch == w) {
-        unsigned n = w * h;
-        for (unsigned i = 0; i < n; ++i) put(G9_DATA, src[i]);
+        send_words(src, w * h);
     } else {
         for (unsigned j = 0; j < h; ++j) {
             const unsigned *row = src + j * pitch;
-            for (unsigned i = 0; i < w; ++i) put(G9_DATA, row[i]);
+            send_words(row, w);
         }
     }
     return 1;
@@ -274,14 +297,12 @@ int g9_texture(unsigned w, unsigned h, const unsigned *argb) {
     tex_w = tex_h = 0;
     unsigned *dst = (tex_cache && tex_cache_cap >= count) ? tex_cache : NULL;
     if (dst) {
-        for (unsigned i = 0; i < count; ++i) {
-            unsigned px = argb[i];
-            dst[i] = px;
-            put(G9_DATA, px);
-        }
-    } else {
-        for (unsigned i = 0; i < count; ++i) put(G9_DATA, argb[i]);
+        unsigned *out = dst, n = count;
+        const unsigned *in = argb;
+        __asm__ volatile("cld; rep movsl" : "+D"(out), "+S"(in), "+c"(n)
+                          : : "cc", "memory");
     }
+    send_words(dst ? dst : argb, count);
     if (!submit(G9_BIND)) return 0;
     tex_bound = 1;
     if (dst) {
@@ -355,6 +376,11 @@ static void trace_swap(void)
     static const char hex[] = "0123456789ABCDEF";
     char line[] = "[G9SWAP] 00000000 00000000\r\n";
     if (count >= 4096) return;
+    if (!count && stream) {
+        const char marker[] = "[G9STREAM] enabled\r\n";
+        for (unsigned i = 0; i < sizeof(marker)-1; ++i)
+            __asm__ volatile("outb %%al, %%dx" :: "a"(marker[i]), "d"((WORD)0x3f8));
+    }
     ++count;
     if (count > 16 && (count & 15)) return;
     DWORD tick = GetTickCount();
@@ -406,37 +432,24 @@ int g9_present(void *hdc, int x, int y) {
                 }
             }
             present_state = want_state;
-        } else if (need_dither && present_state == PRESENT_RAW) {
-            for (unsigned row = 0; row < h; ++row) {
-                unsigned *p = buf + row * w;
-                for (unsigned col = 0; col < w; ++col) {
-                    unsigned c = p[col];
-                    if (!(c & 0x00808080u)) p[col] = dither4_dark(c, row, col);
-                }
-            }
-            present_state = PRESENT_DITHER4;
         } else {
-            if (!seek_pos(0, 0, 0)) return 0;
-            present_state = PRESENT_INVALID;
-            /* Separate the I/O read from each store so a page fault cannot consume
-             * a FIFO word twice. Use a top-down DIB for the ordinary windowed path. */
-            if (!need_dither) {
-                for (unsigned i = 0; i < count; ++i) {
-                    unsigned value = get(G9_DATA);
-                    buf[i] = value;
-                }
-            } else {
+            if (present_state != PRESENT_RAW) {
+                if (!seek_pos(0, 0, 0)) return 0;
+                present_state = PRESENT_INVALID;
+                read_words(buf, count);
+                read_cursor = count;
+                present_state = PRESENT_RAW;
+            }
+            if (need_dither) {
                 for (unsigned row = 0; row < h; ++row) {
                     unsigned *p = buf + row * w;
                     for (unsigned col = 0; col < w; ++col) {
-                        unsigned value = get(G9_DATA);
-                        if (!(value & 0x00808080u)) value = dither4_dark(value, row, col);
-                        p[col] = value;
+                        unsigned c = p[col];
+                        if (!(c & 0x00808080u)) p[col] = dither4_dark(c, row, col);
                     }
                 }
+                present_state = PRESENT_DITHER4;
             }
-            read_cursor = count;
-            present_state = want_state;
         }
     }
     BITMAPINFO info = {0};

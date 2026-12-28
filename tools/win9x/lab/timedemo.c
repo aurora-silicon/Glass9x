@@ -13,6 +13,9 @@
 #define WINVER 0x0400
 #define _WIN32_WINNT 0x0400
 #include <windows.h>
+#ifdef G9_Q2TEST
+#include <winsock.h>
+#endif
 
 #ifndef INVALID_FILE_ATTRIBUTES
 #define INVALID_FILE_ATTRIBUTES ((DWORD)0xFFFFFFFFu)
@@ -953,6 +956,39 @@ static int opengl32_available(void) {
     return 0;
 }
 
+#ifdef G9_Q2TEST
+/* The test release opens a UDP socket even during local demo playback.
+ * With no TCP/IP binding it can leave a modal "UDP_OpenSocket: socket:"
+ * error with no IDOK button. Probe only socket creation, never bind, resolve
+ * a name, send traffic or dismiss a system dialog. Keep shell recovery
+ * working when Winsock itself is missing. */
+static int udp_available(void) {
+    typedef int (WINAPI *startup_fn)(WORD, LPWSADATA);
+    typedef SOCKET (WINAPI *socket_fn)(int, int, int);
+    typedef int (WINAPI *close_fn)(SOCKET);
+    typedef int (WINAPI *cleanup_fn)(void);
+    WSADATA data;
+    int ok = 0;
+    if (!str_copy(g_tmp_path, sizeof(g_tmp_path), g_win_dir) ||
+        !str_cat(g_tmp_path, sizeof(g_tmp_path), "\\SYSTEM\\WSOCK32.DLL") ||
+        !file_exists(g_tmp_path)) return 0;
+    HMODULE dll = LoadLibraryA(g_tmp_path);
+    if (!dll) return 0;
+    startup_fn startup = (startup_fn)(void *)GetProcAddress(dll, "WSAStartup");
+    socket_fn create = (socket_fn)(void *)GetProcAddress(dll, "socket");
+    close_fn release = (close_fn)(void *)GetProcAddress(dll, "closesocket");
+    cleanup_fn cleanup = (cleanup_fn)(void *)GetProcAddress(dll, "WSACleanup");
+    if (startup && create && release && cleanup &&
+        startup(MAKEWORD(1, 1), &data) == 0) {
+        SOCKET sock = create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock != INVALID_SOCKET) ok = release(sock) == 0;
+        cleanup();
+    }
+    FreeLibrary(dll);
+    return ok;
+}
+#endif
+
 /* --- Win95/98SE/Me shell bootstrap --- */
 
 static int bootstrap_shell(int is_win95) {
@@ -1116,6 +1152,12 @@ void WINAPI WinMainCRTStartup(void) {
         log_str("[TD] status=fail reason=no_gl\r\n");
         ExitProcess(13);
     }
+#ifdef G9_Q2TEST
+    if (!udp_available()) {
+        log_str("[TD] status=fail reason=udp\r\n");
+        ExitProcess(17);
+    }
+#endif
     if (!remove_if_exists(TD_LOG_ID1) || !remove_if_exists(TD_LOG_ROOT)) {
         log_str("[TD] status=fail reason=stale_log\r\n");
         ExitProcess(14);
