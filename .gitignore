@@ -29,3 +29,10 @@ G9Wifi.lib
 g9join.buf
 *.hdd.*
 *.ppm
+*.drv
+*.DRV
+*.EXE
+*.COM
+*.HDD
+*.ISO
+__pycache__/
