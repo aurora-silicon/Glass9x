@@ -1,0 +1,24 @@
+LIBRARY RZOLEAUT.DLL
+EXPORTS
+  SysAllocString=fwd_SysAllocString @2
+  SysAllocStringLen=fwd_SysAllocStringLen @4
+  SysFreeString=fwd_SysFreeString @6
+  SysStringLen=fwd_SysStringLen @7
+  VariantInit=fwd_VariantInit @8
+  VariantClear=fwd_VariantClear @9
+  VariantCopy=fwd_VariantCopy @10
+  VariantChangeType=fwd_VariantChangeType @12
+  SafeArrayGetDim=fwd_SafeArrayGetDim @17
+  SafeArrayGetUBound=fwd_SafeArrayGetUBound @19
+  SafeArrayGetLBound=fwd_SafeArrayGetLBound @20
+  SafeArrayAccessData=fwd_SafeArrayAccessData @23
+  SafeArrayUnaccessData=fwd_SafeArrayUnaccessData @24
+  SafeArrayGetElement=fwd_SafeArrayGetElement @25
+  SafeArrayDestroyData=fwd_SafeArrayDestroyData @39
+  SafeArrayGetVartype=rz_SafeArrayGetVartype@8 @77
+  SysStringByteLen=fwd_SysStringByteLen @149
+  SysAllocStringByteLen=fwd_SysAllocStringByteLen @150
+  GetErrorInfo=fwd_GetErrorInfo @200
+  SetErrorInfo=fwd_SetErrorInfo @201
+  CreateErrorInfo=fwd_CreateErrorInfo @202
+  SafeArrayCreateVector=fwd_SafeArrayCreateVector @411
