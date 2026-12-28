@@ -1,0 +1,30 @@
+{
+  "files_sha256": {
+    "G9XPAL.DRV": "bb1487d971424821b2c1e6fda334fefc73d349635f96293ab1906d8db5d1f685",
+    "G9XIDE.COM": "8e6c92df4d877c5dbd21e203e64b60abb8670d4dac04702ebb0785614c312997",
+    "G9XINPT.EXE": "f518db2a42bd85f7569b5ced3631c20c04818f6027c759148031c87ec41dd566",
+    "G9XPCI.COM": "aee5dcf1da28c82bd13ef84a4d71be01f3206e8dbab941a5f5bc59ab0f918a36"
+  },
+  "ide": [
+    "IDENTIFY 1024/16/63 PASS",
+    "LBA 63 matches BIOS PASS",
+    "CHS 0/1/1 matches BIOS PASS",
+    "CHS/LBA28 bounds PASS"
+  ],
+  "boot_events": {
+    "LoadSuccess": [
+      "keyboard.drv",
+      "mouse.drv",
+      "vga.drv"
+    ],
+    "InitCompleteSuccess": [
+      "IOS",
+      "ESDI_506"
+    ],
+    "InitDone": [
+      "Final USER",
+      "Installable Drivers"
+    ]
+  },
+  "vpowerd_load_failed": true
+}
