@@ -61,21 +61,35 @@ def stage(args, tmp):
     if re.search(rb"(?im)^\s*(MaxPhysPage|MinFileCache)\s*=", ini):
         raise ValueError("review existing RAM/cache limits before staging")
     ini = setting(ini, b"[vcache]", b"MaxFileCache", b"32768")
-    if args.probe or args.desktop:
+    if args.probe or args.desktop or args.j516c:
         if not re.search(rb"(?im)^shell=C:\\G9X\\SMCTEST\.EXE\r?$", ini):
             raise ValueError("expected the temporary Glass9x shell")
-        if args.desktop:
+        if args.desktop or args.j516c:
             # Only replace the known one-shot Win95 session launcher.
             if hashlib.sha256(read(PROBE)).hexdigest() != (
                     "fcdd936f974602fe27b51a022c0eee506242a48878be9667f454ac98d9cf14fc"):
                 raise ValueError("unrecognized desktop shell")
-            write("::G9X/G9FIRST.EXE", (args.desktop / "G9FIRST.EXE").read_bytes())
-            write(PROBE, (args.desktop / "G9DESK.EXE").read_bytes())
+            if args.j516c:
+                launcher = (args.j516c / "G9J516C.EXE").read_bytes()
+                if not launcher.startswith(b"MZ"):
+                    raise ValueError("expected the J516c desktop executable")
+                oem = Path(__file__).resolve().parents[2] / "tools/j516c/oeminfo.ini"
+                files = subprocess.check_output(
+                    ["mdir", "-b", "-a", "-i", image, "::WINDOWS/SYSTEM/"])
+                if b"/OEMINFO.INI" in files.upper():
+                    raise ValueError("existing OEM information must be preserved")
+                write("::WINDOWS/SYSTEM/OEMINFO.INI",
+                      oem.read_text(encoding="ascii").replace("\n", "\r\n").encode("ascii") + b"\x1a")
+                write(PROBE, launcher)
+            else:
+                write("::G9X/G9FIRST.EXE", (args.desktop / "G9FIRST.EXE").read_bytes())
+                write(PROBE, (args.desktop / "G9DESK.EXE").read_bytes())
         else:
             write(PROBE, args.probe.read_bytes())
         if args.memory_test:
             ini = setting(ini, b"[386enh]", b"Paging", b"off")
-        else:
+        elif args.probe or args.desktop:
+            # Leave the normal desktop on the seed homepage.
             write(HOME, (build.HERE / "START.HTM").read_bytes())
     if args.wifi:
         picker = args.wifi.read_bytes()
@@ -103,8 +117,11 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--desktop", type=Path, help="Glass9x build directory for one-shot desktop check")
     mode.add_argument("--probe", type=Path, help="test shell EXE, diagnostic disks only")
+    mode.add_argument("--j516c", type=Path, help="J516c build directory for the labelled desktop")
     parser.add_argument("--memory-test", action="store_true", help="disable paging for the RAM probe")
     args = parser.parse_args()
+    if args.j516c and not args.wifi:
+        parser.error("--j516c requires --wifi")
     if args.desktop and not args.cache:
         parser.error("--desktop requires --cache")
     if args.memory_test and not args.probe:
