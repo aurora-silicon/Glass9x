@@ -1,0 +1,25 @@
+Glass9x for J516c | Windows 95 OSR2, Windows 98 and Windows Me
+
+Experimental x86 guest tools for the AuroraCsm RAM disk. Keep the original
+disk offline. Use a disposable copy with the matching J516c firmware.
+
+On a clean Windows installation, copy the G9X folder to the root of C.
+Launch C:\G9X\G9START.EXE once Explorer is running. The Windows 95
+one-shot desktop already starts the individual helpers. Do not run both.
+For a bootable copy with startup configured, use tools/win9x/stage.py.
+
+Windows supplies standard VGA, IDE, PS/2 and PCnet drivers from its own
+Setup source. Install TCP/IP with DHCP on the PCnet adapter. Apple Wi-Fi
+requires the paired firmware and the laptop's own radio. G9XWIFI.EXE
+provides the picker. G9XSMC.EXE displays battery, thermal and fan readings.
+The scroll helper is active only when a native wheel path is unavailable.
+
+The VGA folder contains an optional Mode 12h color repair. Use only on
+a verified AuroraCsm VGA system showing the wrong colors. The staging
+tool handles driver registration and the boot logo. Keep this driver
+out of VBE and third-party display installations.
+
+G9XPCI.COM, G9XIDE.COM and G9XAPM.COM are real-mode DOS diagnostics.
+Run them from an external DOS boot disk for Me. The other EXE probes
+are Windows tools. Use new report names for each diagnostic run.
+No Microsoft files, radio assets, passwords or license data are included.

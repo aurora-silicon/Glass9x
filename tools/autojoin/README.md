@@ -1,4 +1,4 @@
-# J516c Wi-Fi on a clean Windows 95 boot
+# J516c Wi-Fi on a clean Windows 9x boot
 
 This opt-in path uses a trusted boot Mac with a login Keychain, the data cable, and the J516c Broadcom BCM4388. Only the J516c radio connects. Windows uses its PCnet driver and the Microsoft TCP/IP DHCP client. This feature depends on the matching temporary Aura/Mu build and its G9WB radio backend. A standalone Windows installation or a generic Mu image cannot load the profile.
 
@@ -25,6 +25,8 @@ Follow the [radio build instructions](../../patches/win95/radio/README.md) with 
 python3 -B patches/win95/radio/build.py "$GLASS" "$FIRMWARE" "$OUT/auto" --csm "$CSM" --autojoin
 (cd "$OUT/auto" && shasum -a 256 -c evidence.sha256)
 ~~~
+
+The command defaults to Windows 95. For 98 or Me add `--guest win98` or `--guest winme` to the build and match the boot profile to the selected disk and ISO. The wrapper accepts only `j516c-win95-volatile`, `j516c-win98-volatile` and `j516c-winme-volatile`. The Keychain account name stays the same for compatibility. The [J516c verification record](../../docs/j516c-win9x.md) covers the separate 98 SE and Me association and DHCP tests.
 
 Use the entire overlay and its own radio package for the disposable firmware build. Rebuild with CSM and wireless enabled and internal storage disabled. Keep the original sources and media unchanged.
 

@@ -1,9 +1,10 @@
 /*
- * Glass9x Win95 APM Acceptance Probe (G9XAPM.EXE)
+ * Glass9x Win9x APM Acceptance Probe (G9XAPM.EXE)
  * Read-only Win32 i486 (PE subsystem 4.0, ANSI, no CRT, windowless GUI) probe.
- * Dynamically resolves KERNEL32!GetSystemPowerStatus, polls 3 times spaced 3s
- * apart without disrupting the UI, cross-checks against the AuroraCsm G9SM
- * record at 0x000FD000 when present, and writes C:\G9X\APMWIN.TXT.
+ * Compatible with Windows 95, 98, 98 SE and Me. Dynamically resolves
+ * KERNEL32!GetSystemPowerStatus, polls 3 times spaced 3s apart without
+ * disrupting the UI, cross-checks against the AuroraCsm G9SM record at
+ * 0x000FD000 when present, and writes C:\G9X\APMWIN.TXT.
  * Performs no power actions and no hardware I/O.
  */
 #include <windows.h>
@@ -40,6 +41,7 @@ enum {
     CMP_NA = 0,
     CMP_MATCH,
     CMP_NEAR,
+    CMP_PARTIAL,
     CMP_MISMATCH
 };
 
@@ -314,10 +316,66 @@ static void AppendG9smLine(StrBuf *sb, const G9smSample *g9) {
     BufCrlf(sb);
 }
 
+static void AppendOsLine(StrBuf *sb) {
+    OSVERSIONINFOA osvi;
+    DWORD build;
+    const char *tag = "other";
+
+    ZeroBytes(&osvi, (DWORD)sizeof(osvi));
+    osvi.dwOSVersionInfoSize = (DWORD)sizeof(osvi);
+    BufStr(sb, "os: ");
+    if (!GetVersionExA(&osvi)) {
+        BufStr(sb, "unknown");
+        BufCrlf(sb);
+        return;
+    }
+
+    if (osvi.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS) {
+        build = osvi.dwBuildNumber & 0xFFFFu;
+        if (osvi.dwMajorVersion == 4u && osvi.dwMinorVersion == 0u) {
+            tag = "win95";
+        } else if (osvi.dwMajorVersion == 4u && osvi.dwMinorVersion == 10u) {
+            tag = (build >= 2222u) ? "win98se" : "win98";
+        } else if (osvi.dwMajorVersion == 4u && osvi.dwMinorVersion == 90u) {
+            tag = "winme";
+        } else {
+            tag = "win9x";
+        }
+    } else if (osvi.dwPlatformId == VER_PLATFORM_WIN32_NT) {
+        build = osvi.dwBuildNumber;
+        tag = "winnt";
+    } else {
+        build = osvi.dwBuildNumber;
+    }
+
+    BufStr(sb, tag);
+    BufCh(sb, ' ');
+    BufU32(sb, osvi.dwMajorVersion);
+    BufCh(sb, '.');
+    BufU32(sb, osvi.dwMinorVersion);
+    BufCh(sb, '.');
+    BufU32(sb, build);
+    BufStr(sb, " (platform=");
+    BufU32(sb, osvi.dwPlatformId);
+    BufCh(sb, ')');
+    BufCrlf(sb);
+}
+
+static void AppendShellLine(StrBuf *sb) {
+    int has_explorer = (FindWindowA("Shell_TrayWnd", NULL) != NULL);
+    int has_systray  = (FindWindowA("SystemTray_Main", NULL) != NULL);
+    BufStr(sb, "shell: explorer=");
+    BufStr(sb, has_explorer ? "yes" : "no");
+    BufStr(sb, " systray=");
+    BufStr(sb, has_systray ? "yes" : "no");
+    BufCrlf(sb);
+}
+
 static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
                             int win32_known, const G9xPowerStatus *sps,
                             const G9smSample *g9) {
-    int ac_c = CMP_NA, pct_c = CMP_NA, chg_c = CMP_NA;
+    int ac_c = CMP_NA, pct_c = CMP_NA, chg_c = CMP_NA, batt_c = CMP_NA;
+    int win32_no_batt;
     int pct_diff = 0;
     int overall = CMP_NA;
 
@@ -338,29 +396,38 @@ static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
         return CMP_NA;
     }
 
+    win32_no_batt = (sps->battery_flag != 0xFFu && (sps->battery_flag & 0x80u) != 0u);
+
     if (sps->ac_line_status <= 1u && g9->ext_state == 1) {
         ac_c = (sps->ac_line_status == g9->ext_pwr) ? CMP_MATCH : CMP_MISMATCH;
     }
-    if (sps->battery_life_percent <= 100u && g9->batt_state == 1) {
-        pct_diff = (int)sps->battery_life_percent - (int)g9->batt_pct;
-        if (pct_diff == 0)                     pct_c = CMP_MATCH;
-        else if (pct_diff >= -2 && pct_diff <= 2) pct_c = CMP_NEAR;
-        else                                   pct_c = CMP_MISMATCH;
+    if (win32_no_batt && g9->batt_state == 1) {
+        batt_c = CMP_MISMATCH;
     }
-    if (sps->battery_flag != 0xFFu && (sps->battery_flag & 0x80u) == 0u && g9->chg_state == 1) {
+    if (!win32_no_batt && sps->battery_life_percent <= 100u && g9->batt_state == 1) {
+        pct_diff = (int)sps->battery_life_percent - (int)g9->batt_pct;
+        if (pct_diff == 0)                        pct_c = CMP_MATCH;
+        else if (pct_diff >= -2 && pct_diff <= 2) pct_c = CMP_NEAR;
+        else                                      pct_c = CMP_MISMATCH;
+    }
+    if (!win32_no_batt && sps->battery_flag != 0xFFu && g9->chg_state == 1) {
         BYTE wchg = (sps->battery_flag & 0x08u) ? 1u : 0u;
         chg_c = (wchg == g9->charging) ? CMP_MATCH : CMP_MISMATCH;
     }
 
-    if (ac_c == CMP_NA && pct_c == CMP_NA && chg_c == CMP_NA) {
+    if (ac_c == CMP_NA && pct_c == CMP_NA && chg_c == CMP_NA && batt_c == CMP_NA) {
         BufStr(sb, win32_known ? "na(no_overlap)" : "na(win32_unknown)");
         BufCrlf(sb);
         return CMP_NA;
     }
 
-    if (ac_c == CMP_MISMATCH || pct_c == CMP_MISMATCH || chg_c == CMP_MISMATCH) {
+    if (ac_c == CMP_MISMATCH || pct_c == CMP_MISMATCH ||
+        chg_c == CMP_MISMATCH || batt_c == CMP_MISMATCH) {
         overall = CMP_MISMATCH;
         BufStr(sb, "mismatch");
+    } else if (g9->batt_state == 1 && pct_c == CMP_NA && chg_c == CMP_NA) {
+        overall = CMP_PARTIAL;
+        BufStr(sb, "partial");
     } else if (pct_c == CMP_NEAR) {
         overall = CMP_NEAR;
         BufStr(sb, "near");
@@ -376,6 +443,7 @@ static int AppendXcheckLine(StrBuf *sb, int api_present, int win32_ok,
     else                 BufSignedDelta(sb, pct_diff);
     BufStr(sb, " chg=");
     BufStr(sb, (chg_c == CMP_MATCH) ? "match" : ((chg_c == CMP_MISMATCH) ? "mismatch" : "na"));
+    if (batt_c == CMP_MISMATCH) BufStr(sb, " batt=no_battery");
     BufCh(sb, ')');
     BufCrlf(sb);
     return overall;
@@ -424,7 +492,7 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
     int g9sm_has_seq = 0;
     DWORD g9sm_first_seq = 0u;
     int g9sm_seq_adv = 0;
-    int xc_any = 0, xc_mismatch = 0, xc_near = 0;
+    int xc_any = 0, xc_mismatch = 0, xc_partial = 0, xc_near = 0;
     const char *result_tok;
     UINT exit_code;
 
@@ -443,8 +511,10 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
         api_err = GetLastError();
     }
 
-    BufStr(&sb, "Glass9x APM Win95 Probe (G9XAPM.EXE)");
+    BufStr(&sb, "Glass9x APM Win9x Probe (G9XAPM.EXE)");
     BufCrlf(&sb);
+    AppendOsLine(&sb);
+    AppendShellLine(&sb);
     if (api_present) {
         BufStr(&sb, "api: present (KERNEL32!GetSystemPowerStatus)");
     } else {
@@ -546,8 +616,9 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
         xc = AppendXcheckLine(&sb, api_present, win32_ok, win32_known, &sps, &g9);
         if (xc != CMP_NA) {
             xc_any = 1;
-            if (xc == CMP_MISMATCH) xc_mismatch = 1;
-            else if (xc == CMP_NEAR) xc_near = 1;
+            if (xc == CMP_MISMATCH)     xc_mismatch = 1;
+            else if (xc == CMP_PARTIAL) xc_partial = 1;
+            else if (xc == CMP_NEAR)    xc_near = 1;
         }
     }
 
@@ -570,6 +641,7 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
     BufStr(&sb, " xcheck=");
     if (!xc_any)          BufStr(&sb, "na");
     else if (xc_mismatch) BufStr(&sb, "mismatch");
+    else if (xc_partial)  BufStr(&sb, "partial");
     else if (xc_near)     BufStr(&sb, "near");
     else                  BufStr(&sb, "match");
     BufCrlf(&sb);
@@ -583,6 +655,9 @@ void __attribute__((noreturn)) WinMainCRTStartup(void) {
     } else if (win32_known_polls == 0u) {
         result_tok = "ALL_UNKNOWN";
         exit_code = 4u;
+    } else if (xc_mismatch || xc_partial) {
+        result_tok = xc_mismatch ? "SMC_MISMATCH" : "SMC_PARTIAL";
+        exit_code = 5u;
     } else {
         result_tok = "PASS";
         exit_code = 0u;

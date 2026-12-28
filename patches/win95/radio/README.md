@@ -32,3 +32,16 @@ Inspect the overlay, then copy its contents into the disposable AuroraCsm build 
 The glue uses J516c-specific PCI and DART mappings and polls the radio from firmware. Never enable it on another board. Opening the mailbox disables the temporary screen and disk capture paths for the rest of that session. Use only a disposable Windows disk and a trusted test network. Check the scan, association, DHCP and continued picker polling separately. Shut down the guest and return to a known-good firmware and disk to roll back.
 
 The default build uses the manual picker. The [optional Keychain boot profile](../../../tools/autojoin/README.md) adds association before the guest starts.
+
+## Windows 98 and Me profiles
+
+The default remains `--guest win95` with the 504 MiB disk. For [Glass9x staging](../../../tools/win9x/README.md), choose one of the following firmware builds. Use the same volatile CSM source as above. For both 98 and Me, install NASM and include the matching `roms/csm_bios.asm` and preassembled `AuroraCsmBiosRom.h` in the input CSM tree.
+
+~~~sh
+python3 -B patches/win95/radio/build.py "$GLASS" "$FIRMWARE" "$OUT/98" --csm "$CSM" --guest win98
+python3 -B patches/win95/radio/build.py "$GLASS" "$FIRMWARE" "$OUT/me" --csm "$CSM" --guest winme
+(cd "$OUT/98" && shasum -a 256 -c evidence.sha256)
+(cd "$OUT/me" && shasum -a 256 -c evidence.sha256)
+~~~
+
+Both profiles use a 1008 MiB RAM disk with a matching dirty bitmap. Serve `win98.hdd` and `win98.iso` for 98 or `winme.hdd` and `winme.iso` for Me. Me also applies [the EBDA patch](../../win9x/me-ebda.patch) to the copies. Its EBIOS driver failed at startup on the original 1 KiB layout. The patch reserves the whole page below VGA memory, updates the BIOS memory reports and makes IRQ12 read the segment from the BIOS data area. The builder then applies the [IDE BIOS patch](../../win9x/ide-bios.patch) on both 98 and Me. It checks the original 8 KiB ROM against the NASM source, assembles the new image, repairs the checksum and regenerates the embedded bytes. Do not mix a 98 or 95 ROM with the Me overlay. Apply each overlay to its own clean scratch tree, including the ROM subdirectory. Follow the firmware rebuild, storage and radio checks above.

@@ -45,6 +45,28 @@ def package(source, out, overlay):
         f'#define G9_IMAGE_SHA "{sha256(image).hexdigest()}"\n')
 
 
+def select_guest(overlay, guest):
+    """Keep the fixed-size virtual disk and its checkpoint bitmap in sync."""
+    if guest == "win95":
+        return
+    host = overlay / "AuroraCsmUefiHost.c"
+    text = host.read_text()
+    # A 1008 MiB FAT16 disk fits the setup CABs and the installed OS. Current
+    # AuroraCsm maps that geometry as 1024 cylinders x 32 heads x 63 sectors.
+    edits = [
+        ('"win95.hdd"', f'"{guest}.hdd"', 2),
+        ('"win95.iso"', f'"{guest}.iso"', 2),
+        ('STATIC UINT8 DirtyMiB[504];', 'STATIC UINT8 DirtyMiB[1008];', 1),
+        ('504ULL * 1024ULL * 1024ULL', 'sizeof (DirtyMiB) * 1048576ULL', 1),
+        ('504 MiB', '1008 MiB', 3),
+    ]
+    for old, new, count in edits:
+        if text.count(old) != count:
+            raise ValueError(f"unexpected volatile disk layout for {old}")
+        text = text.replace(old, new)
+    host.write_text(text)
+
+
 def build(args):
     out = args.out.resolve()
     if any(out.is_relative_to(d.resolve()) for d in
@@ -71,6 +93,17 @@ def build(args):
             shutil.copyfile(staged / name, overlay / name)
         control = staged / "g9_control.c"
 
+    select_guest(overlay, args.guest)
+    if args.guest in ("win98", "winme"):
+        # Apply the common disk path after Me's IRQ12/EBDA relocation.
+        win9x = HERE.parents[1] / "win9x"
+        (overlay / "roms").mkdir()
+        for name in ("AuroraCsmBiosRom.h", "roms/csm_bios.asm"):
+            shutil.copyfile(args.csm / name, overlay / name)
+        if args.guest == "winme":
+            subprocess.run(["git", "apply", win9x / "me-ebda.patch"], cwd=overlay, check=True)
+        subprocess.run([sys.executable, "-B", win9x / "ide_rom.py", overlay], check=True)
+
     port = out / "port"
     shutil.copytree(HERE / "port", port)
     subprocess.run([sys.executable, "-B", port / "build_port.py"], cwd=port, check=True,
@@ -89,7 +122,7 @@ def build(args):
     objects.extend(sorted((port / "build").glob("*.obj")))
     subprocess.run([os.environ.get("LLVM_AR", "llvm-ar"), "rcs",
                     overlay / "G9Wifi.lib", *objects], check=True)
-    files = [out / "j516wifi.bin", *sorted(overlay.iterdir())]
+    files = [out / "j516wifi.bin", *sorted(f for f in overlay.rglob("*") if f.is_file())]
     (out / "evidence.sha256").write_text("".join(
         f"{sha256(f.read_bytes()).hexdigest()}  {f.relative_to(out)}\n" for f in files))
     print("Private overlay ready. Keep the entire output directory local.")
@@ -102,7 +135,11 @@ if __name__ == "__main__":
         parser.add_argument(name, type=Path)
     parser.add_argument("--csm", type=Path, help="stage the volatile CSM hooks as well")
     parser.add_argument("--autojoin", action="store_true")
+    parser.add_argument("--guest", choices=("win95", "win98", "winme"), default="win95",
+                        help="volatile disk and ISO names, win98 covers both editions")
     args = parser.parse_args()
+    if args.guest != "win95" and not args.csm:
+        parser.error("--guest win98/winme requires --csm")
     if args.autojoin and not args.csm:
         parser.error("--autojoin requires --csm")
     build(args)

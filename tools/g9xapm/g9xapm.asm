@@ -833,10 +833,12 @@ print_apm_err:
     je .e03
     cmp bl, 05h
     je .e05
+    cmp bl, 06h
+    je .e06
     cmp bl, 07h
     je .e07
     cmp bl, 08h
-    je .e01
+    je .e08
     cmp bl, 09h
     je .e09
     cmp bl, 0Ah
@@ -861,8 +863,14 @@ print_apm_err:
 .e05:
     mov si, s_e_pm16conn
     jmp .emit
+.e06:
+    mov si, s_e_pm16unsupp
+    jmp .emit
 .e07:
     mov si, s_e_pm32conn
+    jmp .emit
+.e08:
+    mov si, s_e_pm32unsupp
     jmp .emit
 .e09:
     mov si, s_e_baddev
@@ -1130,7 +1138,9 @@ s_e_pmdis       db 'pm_disabled',0
 s_e_rmconn      db 'rm_connected',0
 s_e_notconn     db 'not_connected',0
 s_e_pm16conn    db 'pm16_connected',0
+s_e_pm16unsupp  db 'pm16_unsupp',0
 s_e_pm32conn    db 'pm32_connected',0
+s_e_pm32unsupp  db 'pm32_unsupp',0
 s_e_baddev      db 'bad_dev',0
 s_e_badparam    db 'bad_param',0
 s_e_noteng      db 'not_engaged',0
