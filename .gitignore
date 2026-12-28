@@ -22,3 +22,10 @@
 *.key
 .env*
 .DS_Store
+*.drv
+*.DRV
+*.EXE
+*.COM
+*.HDD
+*.ISO
+__pycache__/

@@ -1,0 +1,45 @@
+; Glass9x baseline display driver INF for AuroraCsm on J516c
+; Target OS: Windows 95 OSR2.5 (4.00.950 C)
+; Target Hardware: PCI\VEN_1234&DEV_1111 (Standard VGA 640x480x16)
+; Binds to Windows 95 inbox VGA.DRV and VMM32 (*vdd) without modifying MSDISP.INF.
+
+[Version]
+Signature="$CHICAGO$"
+Class=Display
+ClassGUID={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+
+[Manufacturer]
+%Aurora%=Aurora.Mfg
+
+[Aurora.Mfg]
+%PCI\VEN_1234&DEV_1111.DeviceDesc%=AuroraVGA, PCI\VEN_1234&DEV_1111
+
+[AuroraVGA]
+DelReg=AuroraVGA.DelReg
+AddReg=AuroraVGA.AddReg
+
+[AuroraVGA.PosDup]
+*PNP0900
+
+[AuroraVGA.DelReg]
+HKR,,Ver
+HKR,,DevLoader
+HKR,,EnumPropPages
+HKR,INFO
+HKR,DEFAULT
+HKR,MODES
+HKR,CURRENT
+
+[AuroraVGA.AddReg]
+HKR,,Ver,,4.0
+HKR,,DevLoader,,*vdd
+HKR,DEFAULT,Mode,,"4,640,480"
+HKR,DEFAULT,drv,,vga.drv
+HKR,DEFAULT,vdd,,*vdd
+HKR,"MODES\4\640,480"
+
+[Strings]
+Provider="Glass9x"
+Aurora="Aurora Silicon"
+PCI\VEN_1234&DEV_1111.DeviceDesc="AuroraCsm Standard VGA Display Adapter"

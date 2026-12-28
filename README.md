@@ -4,13 +4,42 @@ Windows 95 and Windows 98 Second Edition driver bring-up for Apple silicon. The 
 
 [Mu’s AuroraCsm](https://github.com/aurora-silicon/mu/tree/a5c9dcd1a57a61df680bd96b765e914d1770a2ba/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) executes the x86 guest and presents PC devices. The ARM64 firmware owns the physical controller interfaces. Windows runs its original x86 binaries and loads drivers for the devices it can enumerate. A guest PCI ID alone says nothing about the physical Apple controller behind it.
 
-## First measurement
+## Windows 95 baseline
 
-Build the read-only DOS PCI inventory with NASM and Make.
+| Component | Purpose |
+| --- | --- |
+| [Palette driver](drivers/palette) | Win16 installable driver for the blank VGA DAC on the test firmware |
+| [VGA binding](drivers/display) | Optional device-specific INF for manual testing with the inbox VGA driver |
+| [Input](drivers/input) | Mu keyboard patch and a Win32 exercise for the PS/2 keyboard and pointer |
+| [Storage](drivers/storage) | Mu IDE geometry and addressing fix with a DOS sector comparison |
 
-```sh
-make
-```
+The guest runs on experimental firmware. These packages assume a working Windows 95 OSR2 boot path and a 504 MiB disposable FAT16 disk image. The two Mu patches target the revision linked above. They do not include the separate VM86, BIOS, VGA and temporary disk changes needed by the J516c boot experiment. See the [verification record](docs/j516c-win95.md) before using them.
+
+### Build and stage
+
+Use NASM, Make, MinGW-w64 with an i686 target, Python 3 and mtools. Keep the licensed Windows disk offline and outside the repository. The input exercise is built as a Windows GUI executable with subsystem version 4.0.
+
+~~~sh
+make baseline
+python3 drivers/display/validate_inf.py --guest-image original.hdd@@32256
+python3 tools/stage-win95.py --ide-check original.hdd test.hdd > stage.json
+~~~
+
+The staging tool reads the original as a regular file, checks the single-partition layout, FAT copies, kernel build and known boot driver list, then stages the driver and verifies file contents before publishing a new read-only disk. Use a new output path. Run only in an isolated guest with writes going to RAM or a disposable overlay.
+
+- Without flags, staging adds only G9XPAL.DRV and its SYSTEM.INI registration.
+- **--tools** also copies the DOS probes, input exercise and optional INF to C:\G9X. The INF stays inactive.
+- **--ide-check** includes those files and runs the read-only IDE comparison from AUTOEXEC.BAT before each Windows boot. Each run replaces C:\G9X\IDE.TXT on the disposable copy.
+
+Keep the boot log enabled. After a run with **--ide-check**, save an offline read-only checkpoint and export the checks.
+
+~~~sh
+python3 tools/verify-win95.py checkpoint.hdd > report.json
+~~~
+
+The report compares guest files to local build outputs and checks specific boot events and DOS results. A visual desktop check and physical input exercise are separate. To roll back, discard the overlay and boot the untouched seed with its original firmware.
+
+### PCI inventory
 
 Copy `build/G9XPCI.COM` into a disposable DOS boot disk. At the DOS prompt, before starting Windows, run the following.
 
@@ -23,13 +52,8 @@ The probe queries the PCI BIOS and scans all device and function numbers on bus 
 
 Compare the result to the [sample enumeration](docs/auroracsm-bus00.txt). An AuroraCsm host run using a DOS boot disk, one virtual CPU and 128 MiB returned 11 functions. That sample establishes enumeration only. Windows 95 desktop, Windows 98 SE and physical device functionality each need separate validation.
 
-## First driver milestones
+## Remaining work
 
-1. Capture the DOS report and Windows Device Manager resources from the same firmware revision. Check VGA, the IDE controller and PS/2 input before adding a driver.
-2. Keep a working VGA recovery path. Verify the 640×480 planar modes, palette, cursor and redraw on both systems before trying an accelerated display driver.
-3. Validate a minimal x86 VxD against one documented guest interface. Record the I/O range, interrupt and reset behavior. Test cold boot, warm restart and removal on a disposable disk.
-4. Evaluate WDM support on 98 SE separately. Keep the Windows 95 path independent of WDM.
-
-Use a private working copy of licensed media. Record the OS release, firmware commit and changes, machine, probe hash and a sanitized result. Keep the original disk read-only and leave the Mac’s internal storage inaccessible to the guest.
+Qualify the remaining firmware dependencies, power management, display mode switches, USB, audio, networking, restart and Windows 98 SE separately. Keep the original disk read-only and the Mac's internal storage inaccessible to the guest.
 
 [GlassXP](https://github.com/aurora-silicon/GlassXP) covers Me and the NT 5 family. [Glass7](https://github.com/aurora-silicon/Glass7) covers Vista and 7.

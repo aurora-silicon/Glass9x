@@ -1,0 +1,183 @@
+--- a/Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraMtpInput.h
++++ b/Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraMtpInput.h
+@@ -151,6 +151,9 @@
+ } AURORA_MTP_TP_STATE;
+ 
+ typedef struct {
++  BOOLEAN LegacyKeyboard;  // Preserve make/break transitions for the guest i8042
++  BOOLEAN HasKeyReport;
++  UINT8   Modifiers;
+   UINT8   Keys[8];        // Decoded AURORA_BIOS_KEY values
+   UINT32  KeyCount;
+   BOOLEAN HasPointerEvent;
+@@ -355,6 +358,7 @@
+ AuroraMtpHwPollRaw (
+   IN OUT AURORA_MTP_CONTEXT       *Ctx,
+   IN     UINT32                   NowMs,
++  IN     BOOLEAN                  LegacyKeyboard,
+   OUT    AURORA_MTP_INPUT_EVENTS  *Events
+   );
+ 
+--- a/Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraMtpInput.c
++++ b/Silicon/Apple/AppleSiliconPkg/Application/AuroraBios/AuroraMtpInput.c
+@@ -560,6 +560,20 @@
+   ShiftHeld = ((Modifiers & 0x22u) != 0u);  // Left Shift (0x02) or Right Shift (0x20)
+   Keys      = Payload + 2u;
+ 
++  // A menu key is a one-shot action. A legacy guest needs the actual
++  // press and release reports, including an all-zero release.
++  if (Events->LegacyKeyboard) {
++    for (I = 0; I < 6u; I++) {
++      if (Keys[I] >= 1u && Keys[I] <= 3u) {
++        return;  // HID rollover / POST failure / invalid report
++      }
++    }
++    Events->HasKeyReport = TRUE;
++    Events->Modifiers    = Modifiers;
++    MTP_COPY (Kb->PrevKeys, Keys, 6u);
++    return;
++  }
++
+   // Reject rollover error (all 0x01)
+   if (Keys[0] == 0x01u && Keys[1] == 0x01u) {
+     return;
+@@ -1375,17 +1389,6 @@
+   if (Pkt->ReportType == 0u && Pkt->RequestType == 0u && Pkt->PayloadLength > 0u) {
+     if (Ctx->Keyboard.Present && Pkt->Interface == Ctx->Keyboard.Interface) {
+       Ctx->KbReports++;
+-      if (Ctx->KbReports <= 2u) {
+-        DEBUG ((
+-          DEBUG_ERROR,
+-          "[AURORA MTP] KB report #%u len=%u b0=0x%02x b1=0x%02x b3=0x%02x\r\n",
+-          Ctx->KbReports,
+-          Pkt->PayloadLength,
+-          Pkt->Payload[0],
+-          Pkt->PayloadLength > 1u ? Pkt->Payload[1] : 0u,
+-          Pkt->PayloadLength > 3u ? Pkt->Payload[3] : 0u
+-          ));
+-      }
+       if (Events != NULL) {
+         AuroraMtpDecodeKeyboardReport (
+           &Ctx->KbState,
+@@ -1472,6 +1475,11 @@
+           AuroraMtpStreamConsume (&Ctx->Stream);
+         }
+       }
++      // Finish the whole FIFO word before yielding. Do not merge a
++      // quick press and release into a single empty keyboard report.
++      if (Events != NULL && Events->HasKeyReport) {
++        return;
++      }
+       Budget -= 4u;
+     }
+     while (Budget > 0u) {
+@@ -1485,6 +1493,9 @@
+       } else if (Ready) {
+         HandleDecodedPacket (Ctx, &Pkt, NowMs, Events);
+         AuroraMtpStreamConsume (&Ctx->Stream);
++      }
++      if (Events != NULL && Events->HasKeyReport) {
++        return;
+       }
+       Budget--;
+     }
+@@ -2143,6 +2154,7 @@
+ AuroraMtpHwPollRaw (
+   IN OUT AURORA_MTP_CONTEXT       *Ctx,
+   IN     UINT32                   NowMs,
++  IN     BOOLEAN                  LegacyKeyboard,
+   OUT    AURORA_MTP_INPUT_EVENTS  *Events
+   )
+ {
+@@ -2150,7 +2162,11 @@
+     return FALSE;
+   }
+   ZeroMem (Events, sizeof (*Events));
++  Events->LegacyKeyboard = LegacyKeyboard;
+   MtpDrainRx (Ctx, NowMs, Events);
++  if (LegacyKeyboard) {
++    return Events->HasKeyReport || Events->HasPointerEvent || Events->TapPulse;
++  }
+   AuroraMtpTickKeyboardRepeat (&Ctx->KbState, NowMs, Events);
+   return (Events->KeyCount > 0u || Events->HasPointerEvent || Events->TapPulse);
+ }
+--- a/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/AuroraCsmUefiHost.c
++++ b/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/AuroraCsmUefiHost.c
+@@ -1841,6 +1841,62 @@
+   [0x51] = 0x150, [0x52] = 0x148                                  // Down, Up
+ };
+ 
++STATIC BOOLEAN
++HidContains (CONST UINT8 *Keys, UINT32 Length, UINT8 Usage)
++{
++  for (UINT32 I = 0; I < Length; I++) {
++    if (Keys[I] == Usage) {
++      return TRUE;
++    }
++  }
++  return FALSE;
++}
++
++// A boot report can release six keys, change eight modifiers and press six
++// new keys. The legacy poller reserves space for the entire transition.
++STATIC UINT32
++CsmMtpKeyEvents (
++  UEFI_CSM_HOST_CTX  *H,
++  UINT8              Mods,
++  CSM_INPUT_EVENT    *Events
++  )
++{
++  STATIC CONST UINT16 ModScan[8] = {
++    0x1D, 0x2A, 0x38, 0x15B, 0x11D, 0x36, 0x138, 0x15C
++  };
++  CONST UINT8 *Keys = H->Mtp.KbState.PrevKeys;
++  UINT32      Count = 0;
++
++  for (UINT32 Phase = 0; Phase < 2; Phase++) {
++    CONST UINT8 *From = Phase ? Keys : H->PrevHidKeys;
++    CONST UINT8 *Other = Phase ? H->PrevHidKeys : Keys;
++    if (Phase == 1u) {
++      for (UINT32 I = 0; I < 8u; I++) {
++        if ((Mods ^ H->PrevHidMods) & (1u << I)) {
++          Events[Count].Kind   = (Mods & (1u << I)) ? CSM_INPUT_KEY_DOWN : CSM_INPUT_KEY_UP;
++          Events[Count].Param1 = ModScan[I];
++          Events[Count].Param2 = 0;
++          Count++;
++        }
++      }
++    }
++    for (UINT32 I = 0; I < 6u; I++) {
++      UINT8 Usage = From[I];
++      if (Usage >= 128u || !mHidToPs2Set1[Usage] ||
++          HidContains (From, I, Usage) || HidContains (Other, 6u, Usage)) {
++        continue;
++      }
++      Events[Count].Kind   = Phase ? CSM_INPUT_KEY_DOWN : CSM_INPUT_KEY_UP;
++      Events[Count].Param1 = mHidToPs2Set1[Usage];
++      Events[Count].Param2 = 0;
++      Count++;
++    }
++  }
++  H->PrevHidMods = Mods;
++  CopyMem (H->PrevHidKeys, Keys, sizeof (H->PrevHidKeys));
++  return Count;
++}
++
+ STATIC UINT16 AsciiToPs2Set1 (CHAR16 Ch) {
+   if (Ch >= L'a' && Ch <= L'z') return mHidToPs2Set1[0x04 + (Ch - L'a')];
+   if (Ch >= L'A' && Ch <= L'Z') return mHidToPs2Set1[0x04 + (Ch - L'A')];
+@@ -1902,7 +1958,13 @@
+   if (H->MtpReady) {
+     AURORA_MTP_INPUT_EVENTS  Ev;
+     UINT32                   NowMs = (UINT32)(NowNs / 1000000ULL);
+-    if (AuroraMtpHwPollRaw (&H->Mtp, NowMs, &Ev)) {
++    BOOLEAN                  Legacy = H->Machine != NULL &&
++                                      H->Machine->ActiveBootMode == CSM_BOOT_LEGACY_BIOS;
++    // At most 20 keyboard events plus pointer motion and a tap pair.
++    if ((!Legacy || MaxEvents >= 23u) && AuroraMtpHwPollRaw (&H->Mtp, NowMs, Legacy, &Ev)) {
++      if (Ev.HasKeyReport) {
++        Count += CsmMtpKeyEvents (H, Ev.Modifiers, Events);
++      }
+       if (Ev.HasPointerEvent && Count < MaxEvents) {
+         Events[Count].Kind   = CSM_INPUT_MOUSE_MOVE;
+         Events[Count].Param1 = Ev.DeltaX;
