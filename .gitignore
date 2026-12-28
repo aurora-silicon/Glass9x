@@ -22,3 +22,10 @@
 *.key
 .env*
 .DS_Store
+
+# J516c radio and volatile boot outputs
+G9Image.h
+G9Wifi.lib
+g9join.buf
+*.hdd.*
+*.ppm

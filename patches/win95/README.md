@@ -64,8 +64,12 @@ python3 -B patches/win95/stage.py "$SEED" "$OUT/win95.hdd" \
 sh tools/win95/verify.sh "$HOST" "$SEED" "$ISO" "$OUT/npm" "$OUT/check"
 ~~~
 
+For the J516c desktop run `sh tools/j516c/build.sh` and add `--j516c build` to the staging command with the picker. This replaces the known temporary launcher, adds the MacBook Pro model in OEMINFO.INI and labels matching devices when the desktop starts. The English device descriptions and instance numbers are specific to this OSR2 seed. The hardware IDs and driver bindings stay intact. The two monitor records refer to the same internal display. The [optional boot profile](../../tools/autojoin/README.md) handles Wi-Fi before DHCP.
+
 Omit the cache and Wi-Fi arguments for a disk with just the memory setting. Add `--desktop build` for the one-shot on-device diagnostic with the known desktop shell. That variant starts the local browser check before the Wi-Fi picker. The browser reports readiness through a fixed window title. The guest helper sends memory counts and fixed events over COM1. It does not collect arbitrary titles, network names or input.
 
 HOST must be an AuroraCsm host runner with the Win95 fixes, serial output, copy-on-write disks and an isolated PCnet wire fixture. The verifier boots two scratch disks with one vCPU at 768 MiB. The memory probe allocates 52 blocks of 8 MiB, writes different boundary markers on each 4 KiB page and checks all 106,496 pages in reverse order before freeing them. The web probe waits for the local JavaScript checks and checks for a DHCP acknowledgment. Inspect web.ppm and verify evidence.sha256 from the same working directory. The exact RAM check is specific to this OS build.
 
 A local page pass does not establish Internet access. Verify a public page separately on the physical machine after joining Wi-Fi. Keep screenshots and disk capture disabled once network selection starts.
+
+See the [J516c verification record](../../docs/j516c-win95-768.md) for the tested builds and limitations.

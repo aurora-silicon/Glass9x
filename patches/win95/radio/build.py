@@ -63,6 +63,14 @@ def build(args):
         if "G9Startup(H);" not in (overlay / "AuroraCsmUefiHost.c").read_text():
             raise ValueError("radio patch did not apply in the output directory")
     control = HERE / "control" / "g9_control.c"
+    if args.autojoin:
+        staged = out / "autojoin"
+        subprocess.run([sys.executable, "-B", HERE.parent / "autojoin" / "prepare.py",
+                        overlay, control, staged], check=True)
+        for name in ("G9Radio.inc", "AuroraCsmUefiHost.c"):
+            shutil.copyfile(staged / name, overlay / name)
+        control = staged / "g9_control.c"
+
     port = out / "port"
     shutil.copytree(HERE / "port", port)
     subprocess.run([sys.executable, "-B", port / "build_port.py"], cwd=port, check=True,
@@ -93,4 +101,8 @@ if __name__ == "__main__":
     for name in ("glass", "firmware", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--csm", type=Path, help="stage the volatile CSM hooks as well")
-    build(parser.parse_args())
+    parser.add_argument("--autojoin", action="store_true")
+    args = parser.parse_args()
+    if args.autojoin and not args.csm:
+        parser.error("--autojoin requires --csm")
+    build(args)

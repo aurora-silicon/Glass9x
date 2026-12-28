@@ -30,3 +30,5 @@ Inspect the overlay, then copy its contents into the disposable AuroraCsm build 
 ~~~
 
 The glue uses J516c-specific PCI and DART mappings and polls the radio from firmware. Never enable it on another board. Opening the mailbox disables the temporary screen and disk capture paths for the rest of that session. Use only a disposable Windows disk and a trusted test network. Check the scan, association, DHCP and continued picker polling separately. Shut down the guest and return to a known-good firmware and disk to roll back.
+
+The default build uses the manual picker. The [optional Keychain boot profile](../../../tools/autojoin/README.md) adds association before the guest starts.
