@@ -126,7 +126,9 @@ explicitly checked fail-closed before producing a `PASS` verdict.
   `>= 80%` of each fan's max RPM; fans stuck at `0 RPM` at `>= 90 °C` for
   `> 60 s` or remaining stopped at `>= 90 °C` at session end; single-fan stall
   asymmetry; or fan policy stuck unknown (`mask & 8 == 0`) for `>= 3`
-  consecutive polls.
+  consecutive unexplained polls. A proven SMC wake before manual mode
+  is accounted for separately in FM-13. All its samples still count as
+  unknown in the policy totals and must satisfy the thermal guard.
   - *Detection*: Enforce strict tachometer bounds on every `fan=2` sample,
     monitor stalled-hot duration, single-rotor stall streaks, and policy
     transition duration.
@@ -141,14 +143,30 @@ explicitly checked fail-closed before producing a `PASS` verdict.
 ### 3. Cold Fan Spin-Up Safety
 
 - **FM-13: Premature boost acquisition during cold spin-up**: Aura attempts to
-  unlock/acquire fans while either rotor is below `1,000 RPM`, or immediately on
+  set manual mode while either rotor is below `1,000 RPM`, or immediately on
   the first poll above `1,000 RPM` without the 1-poll deferral required by
   [Aura’s supervised fan policy](https://github.com/aurora-silicon/aura/blob/a98efeca8d666b60caea5e3e8f16db91301a548a/docs/windows-csm-smc.md).
   - *Detection*: Track cold-start slow-fan state (`hot >= 75.0 °C` with
     `rpm0 < 1000` or `rpm1 < 1000`, or invalid tach/max bits before ownership).
-    Fail closed if `fan=2` or `mask=3F7/fan=0` occurs while `< 1000 RPM`, or
+    Fail closed if `fan=2` or unexplained `mask=3F7/fan=0` occurs while `< 1000 RPM`, or
     without at least one deferred poll after first clearing `1,000 RPM`, or
     without `HV: CSM fans spinning, deferring acquisition` in `console.log`.
+  - *SMC wake*: At 74 °C with two stopped rotors the SMC can start both
+    fans before Aura requests manual mode. The host still reports policy
+    unknown. Require ordered, timestamped `HV: CSM wake` markers for
+    `system`, `automatic` and `manual`. Match the poll numbers to
+    `seq = 2 × poll`, temperatures and RPM in the serial capture. Require
+    two idle samples, complete intervening data, stable plausible limits,
+    bounded mode and spin-up times and two live polls before manual mode.
+    Each manual acquisition needs its own deferral between the automatic
+    and manual markers. An SMC takeover must be the last fan event even
+    when a low temperature could also explain a return to automatic mode.
+    Only polls from the request up to but excluding manual acquisition are
+    explained by this exchange. A drop below 70 °C before acquisition
+    instead requires a matching `cancel` marker and verified release
+    within six seconds. A canceled wake cannot qualify as verified boost.
+    Missing evidence cannot establish a wake.
+    Legacy captures continue to use the ordinary unknown-policy limit.
 - **FM-14: Warm-start run mistaken for cold spin-up verification**: Chassis was
   already warm (`rpm >= 1000` from `seq=2`), so the cold-start deferral code
   path never ran.
@@ -283,6 +301,16 @@ python3 -B tools/win9x/lab/endurance.py \
   --artifact "$PRIVATE/session-receipt.json" \
   "$PRIVATE/guest-serial.bin" "$PRIVATE/console.log"
 ~~~
+
+For a supervised J516c cold boot add `--require-cold-start`,
+`--require-release-verified` and `--require-gpu-power-off`. Select
+`--gpu agx-compare` for matched desktop tests or `--gpu agx-gpu-only`
+for game timing. Inspect `cold_start.smc_wake_polls` for the number of
+pre-manual polls supported by paired evidence. `cold_start.canceled_wakes`
+counts requests that cooled off and verified release before a manual
+target was written. Capture the entire transition including the first
+verified boost and terminal release. Closing in the middle can leave
+insufficient proof even if shutdown succeeded.
 
 ### CPU-Only / Non-AGX Thermal Endurance Run
 

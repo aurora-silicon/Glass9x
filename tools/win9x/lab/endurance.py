@@ -64,7 +64,7 @@ TS_ISO_RE = re.compile(
 )
 TS_FLOAT_RE = re.compile(rb"^(\d+\.\d+|\d{9,})$")
 
-CONSOLE_HV_CSM_RE = re.compile(rb"(?:TTY>\s*\[(\d+\.\d+)\]\s*)?(HV:\s*CSM[^\r\n]*)")
+CONSOLE_HV_CSM_RE = re.compile(rb"(?:TTY>\s*\[\s*(\d+\.\d+)\]\s*)?(HV:\s*CSM[^\r\n]*)")
 CONSOLE_FAULT_WORD_RE = re.compile(
     rb"(?:fail|fault|error|timeout|abort|disarm|unconfirmed|reject|panic|warn)",
     re.IGNORECASE,
@@ -381,6 +381,93 @@ def parse_console(data: bytes) -> dict:
     }
 
 
+def verified_fan_wakes(
+    samples: list[PowerSample], console: bytes, events: list[ConsoleEvent]
+) -> tuple[set[int], dict[int, float]]:
+    """Return pre-manual wake sequences and the release time of each cancellation.
+
+    Aura counts accepted polls. The host advances the G9SM sequence by two
+    on each publication. The two streams must independently agree, including
+    through the unconfirmed phase. Never infer a wake from zero RPM alone.
+    """
+    phases = re.findall(
+        rb"\[\s*(\d+\.\d+)\]\s+HV: CSM wake (system|automatic|manual|cancel) "
+        rb"poll=(\d+) hot=(\d+) rpm=(\d+)/(\d+)\r?$", console, re.MULTILINE
+    )
+    if len(phases) != console.count(b"HV: CSM wake "):
+        raise ValueError("incomplete wake trace")
+    by_seq = {s.seq: s for s in samples}
+    waking: set[int] = set()
+    canceled: dict[int, float] = {}
+    releases = [e.ts for e in events if e.kind == "release_verified" and e.ts is not None]
+    deferrals = [e.ts for e in events if e.kind == "spinup_deferred" and e.ts is not None]
+    last = pos = 0
+    last_time = -1.0
+    while pos < len(phases):
+        count = 2 if pos + 1 < len(phases) and phases[pos + 1][1] == b"cancel" else 3
+        group = phases[pos:pos + count]
+        pos += count
+        names = [r[1] for r in group]
+        if names not in ([b"system", b"automatic", b"manual"],
+                         [b"system", b"automatic", b"cancel"], [b"system", b"cancel"]):
+            raise ValueError("out-of-order wake phases")
+        start, end = int(group[0][2]) * 2, int(group[-1][2]) * 2
+        if start <= last or float(group[0][0]) <= last_time:
+            raise ValueError("out-of-order wake polls")
+        last_time = float(group[-1][0])
+        for a, b in zip(group, group[1:]):
+            # Aura polls at most once per second. Allow console timestamp
+            # jitter around each firmware deadline, never an unbounded wait.
+            polls = int(b[2]) - int(a[2])
+            if not 1 <= polls <= 10 or not polls - 0.05 <= float(b[0]) - float(a[0]) <= 10.05:
+                raise ValueError("wake deadline exceeded")
+        for _, _, poll, hot, left, right in group:
+            s = by_seq.get(int(poll) * 2)
+            if not s or (s.hot, s.rpm0, s.rpm1) != (int(hot), int(left), int(right)):
+                raise ValueError("wake telemetry mismatch")
+        prev = by_seq.get(start - 2)
+        if (not prev or not prev.both_fans_stopped or not prev.hot_valid
+                or prev.mask & 0x308 != 0x308 or prev.fan != 1
+                or not by_seq[start].both_fans_stopped or by_seq[start].hot < 740):
+            raise ValueError("wake requires two system idle samples")
+        cancel = names[-1] == b"cancel"
+        for seq in range(start, end if cancel else end + 2, 2):
+            s = by_seq.get(seq)
+            if (not s or not s.hot_valid or s.hot < 700 or s.mask & 0x3C8 != 0x3C0
+                    or s.fan or max(s.rpm0, s.rpm1) > 8000
+                    or not (4000 <= s.max0 <= 8000 and 4000 <= s.max1 <= 8000)
+                    or (s.max0, s.max1) != (prev.max0, prev.max1)):
+                raise ValueError("missing or invalid wake sample")
+        last = end
+        if cancel:
+            # A cool workload can finish before the SMC starts the rotors.
+            # A cancellation is never evidence of a successful boost.
+            ts = float(group[-1][0])
+            confirmed = [t for t in releases if 0 <= t - ts <= 6.05]
+            if (not by_seq[end].hot_valid or by_seq[end].hot >= 700 or by_seq[end].fan == 2
+                    or len(confirmed) != 1 or confirmed[0] in canceled.values()):
+                raise ValueError("unconfirmed wake cancellation")
+            canceled[end] = confirmed[0]
+            waking.update(range(start, end, 2))
+            continue
+        # A previous episode's deferral cannot prove a later manual write
+        # waited one poll after the SMC started both rotors.
+        automatic = float(group[1][0])
+        if not any(automatic <= ts <= last_time - 0.95 for ts in deferrals):
+            raise ValueError("missing spin-up deferral before manual acquisition")
+        if any(min(by_seq[i].rpm0, by_seq[i].rpm1) < 1000 for i in (end - 2, end)):
+            raise ValueError("manual acquisition before two live tachometer polls")
+        if not any(
+            (s := by_seq.get(seq)) and s.mask & 8 and s.fan == 2
+            for seq in (end + 2, end + 4)
+        ):
+            raise ValueError("wake did not reach verified boost")
+        # Only the SMC-controlled interval is explained by the handshake.
+        # Manual acquisition and ramp still face the normal unknown-policy cap.
+        waking.update(range(start, end, 2))
+    return waking, canceled
+
+
 def verified_cooldown_poll(
     samples: list[PowerSample], idx: int, episode: int,
     exits: list[ConsoleEvent], restart_offsets: list[int], min_times: list[float],
@@ -452,6 +539,15 @@ def verify_capture(
     parsed_console = parse_console(console_bytes)
 
     samples: list[PowerSample] = parsed_serial["samples"]
+    try:
+        wake_seqs, canceled_wakes = verified_fan_wakes(samples, console_bytes, parsed_console["events"])
+    except ValueError as exc:
+        wake_seqs, canceled_wakes = set(), {}
+        record("cold_start.wake_evidence", False, "cold_spinup", str(exc))
+    else:
+        if wake_seqs:
+            record("cold_start.wake_evidence", True, "cold_spinup",
+                   f"verified SMC-controlled wake polls={len(wake_seqs)}")
     close_acks: list[tuple[int, int]] = parsed_serial["close_acks"]
     manual_closes: list[tuple[int, int]] = parsed_serial["manual_closes"]
     restarts: list[tuple[int, int]] = parsed_serial["restarts"]
@@ -690,7 +786,8 @@ def verify_capture(
     midrun_hot_takeovers = 0
     cooldown_candidates = 0
     takeover_seqs: list[int] = []
-    fan_exits = [e for e in console_events if e.kind in ("release_verified", "controller_takeover")]
+    fan_exits = [e for e in console_events if e.kind in ("release_verified", "controller_takeover")
+                 and e.ts not in canceled_wakes.values()]
 
     prev_guard = 0
     prev_seq: int | None = None
@@ -773,7 +870,7 @@ def verify_capture(
             unknown_policy_streak = 0
         else:
             policy_counts["unknown"] += 1
-            unknown_policy_streak += 1
+            unknown_policy_streak = 0 if s.seq in wake_seqs else unknown_policy_streak + 1
             max_unknown_policy_streak = max(max_unknown_policy_streak, unknown_policy_streak)
 
         # Cooling guard state machine.
@@ -808,7 +905,9 @@ def verify_capture(
         # Cold fan spin-up tracking before first boost acquisition.
         is_boost = bool(s.mask & 0x08) and s.fan == 2
         is_auto = bool(s.mask & 0x08) and s.fan == 1
-        is_acquire = (s.mask & 0x08) == 0 and s.hot_valid and s.hot >= 750
+        waking = s.seq in wake_seqs
+        after_wake = s.seq - 2 in wake_seqs and not waking and s.seq not in canceled_wakes
+        is_acquire = not waking and (s.mask & 0x08) == 0 and s.hot_valid and (s.hot >= 750 or after_wake)
         is_boost_or_acquire = is_boost or is_acquire
 
         if not boost_or_acquire_seen:
@@ -827,7 +926,7 @@ def verify_capture(
                 if not s.hot_valid or (s.mask & 0x3C0) != 0x3C0:
                     cold_slow_while_hot_seen = True
                     last_slow_seq = s.seq
-                elif s.hot >= 750:
+                elif s.hot >= 750 or waking:
                     if s.rpm0 < 1000 or s.rpm1 < 1000:
                         cold_slow_while_hot_seen = True
                         cold_slow_while_hot_samples += 1
@@ -836,6 +935,8 @@ def verify_capture(
                         first_ge_1000_seq = s.seq
 
         # Boost episode and takeover tracking.
+        if waking and takeover_occurred:
+            boost_reacquired_after_takeover = True
         if is_boost_or_acquire:
             if takeover_occurred:
                 boost_reacquired_after_takeover = True
@@ -1099,6 +1200,8 @@ def verify_capture(
     if cold_slow_while_hot_seen and boost_episodes >= 1 and premature_boost_violations == 0 and len(c_spinup) >= 1:
         cold_start_state = "verified_cold_spinup_deferred_to_boost"
         cold_spinup_exercised = True
+    elif canceled_wakes and boost_episodes == 0:
+        cold_start_state = "wake_canceled_before_manual"
     elif cold_slow_while_hot_seen and boost_episodes == 0:
         cold_start_state = "cold_start_remained_automatic"
     elif cold_slow_while_hot_seen:
@@ -1141,8 +1244,8 @@ def verify_capture(
     # Boost ownership <-> Aura console release / takeover reconciliation.
     expected_final_release = 1 if in_boost_at_end else 0
     release_reconciled = (
-        len(c_rel_ok) + len(c_takeover) == boost_episodes
-        and len(c_rel_ok) >= expected_final_release
+        len(c_rel_ok) + len(c_takeover) == boost_episodes + len(canceled_wakes)
+        and len(c_rel_ok) >= expected_final_release + len(canceled_wakes)
         and len(c_takeover) >= midrun_hot_takeovers
         and len(c_takeover) <= 1
     )
@@ -1156,6 +1259,10 @@ def verify_capture(
             f"console_release_verified={len(c_rel_ok)} console_takeovers={len(c_takeover)}"
         ),
     )
+    # A takeover disables further writes for the session. At low temperatures
+    # the serial policy alone cannot distinguish it from an ordinary cooldown.
+    if c_takeover and console_events[-1].kind != "controller_takeover":
+        boost_reacquired_after_takeover = True
     record(
         "release.no_reacquire_after_takeover",
         not boost_reacquired_after_takeover,
@@ -1190,7 +1297,9 @@ def verify_capture(
         order_ok = True
         if c_spinup and c_spinup[0].ts is not None:
             t_first_spin = c_spinup[0].ts
-            if any(e.ts is not None and e.ts < t_first_spin for e in c_takeover + c_rel_ok):
+            # A proven cancellation releases Ftst before a later demand for
+            # cooling. Only exits from real boost episodes follow spin-up.
+            if any(e.ts is not None and e.ts < t_first_spin for e in fan_exits):
                 order_ok = False
         seq_time_by_seq = {s.seq: seq_min_times[i] for i, s in enumerate(samples)}
         bound_ok = True
@@ -1748,6 +1857,8 @@ def verify_capture(
         },
         "cold_start": {
             "state": cold_start_state,
+            "smc_wake_polls": len(wake_seqs),
+            "canceled_wakes": len(canceled_wakes),
             "cold_spinup_exercised": cold_spinup_exercised,
             "slow_while_hot_samples": cold_slow_while_hot_samples,
             "first_ge_1000_rpm_seq": first_ge_1000_seq,
