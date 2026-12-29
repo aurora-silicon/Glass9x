@@ -63,7 +63,7 @@ For the delayed Me exercise, add `--defer` to the companion command. The lab pro
 
 ## Installed desktop and IDE replay
 
-Use a private, **shut down** 1008 MiB installation with `G9START.EXE` already on the desktop startup path. Keep the installed seed read-only. Build `make win9x-lab`. Compile the host with the same [IDE BIOS overlay](https://github.com/aurora-silicon/mu/blob/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6/Tools/LegacyCsm/win9x/disk.py) and, on Me, the matching EBDA changes. Use the synthetic radio, SMC and PCnet lab configuration above.
+Use a private, **shut down** 1008 MiB installation with `G9START.EXE` already on the desktop startup path. Keep the installed seed read-only. Build `make win9x-lab`. Compile the host with the same [IDE BIOS overlay](https://github.com/aurora-silicon/mu/blob/f7f88f02b73211e4451894990981be99b3d84dab/Tools/LegacyCsm/win9x/disk.py) and, on Me, the matching EBDA changes. Use the synthetic radio, SMC and PCnet lab configuration above.
 
 ~~~sh
 python3 -B tools/win9x/lab/run.py "$HOST" "$ISO" "$PRIVATE/installed.hdd" "$PRIVATE/replay" --installed

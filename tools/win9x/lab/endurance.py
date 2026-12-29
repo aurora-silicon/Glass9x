@@ -465,6 +465,12 @@ def verified_fan_wakes(
         # Only the SMC-controlled interval is explained by the handshake.
         # Manual acquisition and ramp still face the normal unknown-policy cap.
         waking.update(range(start, end, 2))
+    # Aura may take the shared test key at 74 C with both rotors stopped.
+    # A console truncated before that wake must not reuse an earlier release.
+    for s in samples:
+        if (s.both_fans_stopped and s.hot_valid and s.hot >= 740
+                and not s.mask & 8 and s.seq not in waking):
+            raise ValueError("stationary fan transition without wake evidence")
     return waking, canceled
 
 

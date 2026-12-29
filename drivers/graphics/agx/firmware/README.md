@@ -21,7 +21,7 @@ Use the [Glass engine build](../README.md) with an unmodified public Glass
 checkout and the [native Mesa compiler](../../README.md) with matching
 sources. The J516c lab uses Glass commit
 `78315cf42627554afe978f2772367aa3c7eb40d3`, Mesa `ebfe71e46171` and
-Mu `bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6`. Use LLVM clang, llvm-lib,
+Mu `f7f88f02b73211e4451894990981be99b3d84dab`. Use LLVM clang, llvm-lib,
 llvm-ar, llvm-nm and lld-link. Keep outputs outside the repositories.
 
 The comparison builds used Aurora Mesa `ebfe71e4617165995738b09719e2172923b02c74`
