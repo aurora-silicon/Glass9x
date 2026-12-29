@@ -49,7 +49,7 @@ done
 
 Earlier 98 SE attempts retained the files while losing live power telemetry.
 The guest shutdown path closed the power service and the TSO teardown also
-released it. The [restart patch](../patches/win95/restart-power.patch) keeps
+released it. The [restart patch](https://github.com/aurora-silicon/Glass9x/blob/fec1c2dc47fe22f687b453295f761f7db4d468dc/patches/win95/restart-power.patch) keeps
 the service active across the in-place reset. Require advancing samples
 and a comparable Windows battery reading on both sides of the reset.
 

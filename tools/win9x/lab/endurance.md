@@ -27,7 +27,7 @@ data.
    ([patches/win95/cooling/](../../../patches/win95/cooling/)).
 3. **Require confirmed SMC release and cold-start safety**: Cross-check host
    `[CSM-POWER] close ack=1` against Aura EL2 `console.log` fan-ownership
-   transitions, cold fan spin-up 1-poll deferral (`aura-stationary-fans.patch`),
+   transitions, cold fan spin-up 1-poll deferral (Aura SMC boost),
    and non-reacquisition after SMC takeover.
 4. **Match host, console, and GPU evidence**: Reject cross-paired serial and
    console logs, macOS host OpenCL captures (`[G9GPU]`), AGX faults/mismatches,
@@ -143,7 +143,7 @@ explicitly checked fail-closed before producing a `PASS` verdict.
 - **FM-13: Premature boost acquisition during cold spin-up**: Aura attempts to
   unlock/acquire fans while either rotor is below `1,000 RPM`, or immediately on
   the first poll above `1,000 RPM` without the 1-poll deferral required by
-  `patches/win95/aura-stationary-fans.patch`.
+  [Aura’s supervised fan policy](https://github.com/aurora-silicon/aura/blob/a98efeca8d666b60caea5e3e8f16db91301a548a/docs/windows-csm-smc.md).
   - *Detection*: Track cold-start slow-fan state (`hot >= 75.0 °C` with
     `rpm0 < 1000` or `rpm1 < 1000`, or invalid tach/max bits before ownership).
     Fail closed if `fan=2` or `mask=3F7/fan=0` occurs while `< 1000 RPM`, or

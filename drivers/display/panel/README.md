@@ -55,13 +55,12 @@ Windows files and unfiltered logs private.
 ## Firmware and hardware verification
 
 Start with the private [G15C firmware overlay](../../graphics/agx/firmware/).
-Pass the matching Mu AuroraCsm directory and the power/radio profile's
-AuroraCsmCore.c. The builder uses the neighboring Glass portable DCP,
+Pass AuroraCsm and AuroraCsmCore.c from the same [Mu export](../../../patches/win9x/README.md). The builder uses the neighboring Glass portable DCP,
 RTKit and DART sources. Use the same LLVM setup as the G15C build.
 
 ~~~sh
 python3 -B "$PANEL/build.py" "$GLASS" "$PRIVATE/compare" "$PRIVATE/panel-fw" \
-  --csm "$CSM" --core "$RADIO/AuroraCsmCore.c" --exercise > "$PRIVATE/panel-fw.json"
+  --csm "$CSM" --core "$CSM/AuroraCsmCore.c" --exercise > "$PRIVATE/panel-fw.json"
 ~~~
 
 Apply the full overlay last when linking the J516c CSM firmware. In

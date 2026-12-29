@@ -40,4 +40,4 @@ Preserve the report after a clean guest shutdown or a verified offline checkpoin
 
 ## Mu keyboard patch
 
-[The companion patch](auroracsm-mtp-keys.patch) targets Mu revision `a5c9dcd1a57a61df680bd96b765e914d1770a2ba` (the same base as the [IDE patch](../storage)) and gates on `CSM_BOOT_LEGACY_BIOS`, which applies to Windows 95, 98 FE, 98 SE and Me alike. It uses the existing USB HID to Set 1 table, consumes one keyboard report per poll including releases, and emits up to 20 keyboard transitions plus pointer motion and a tap pair (23 slots out of 32 supplied by the core). It includes neither a firmware blob nor the temporary loader.
+Mu includes the [MTP keyboard fix](https://github.com/aurora-silicon/mu/commit/db5c704) and gates on `CSM_BOOT_LEGACY_BIOS`, which applies to Windows 95, 98 FE, 98 SE and Me alike. It uses the existing USB HID to Set 1 table, consumes one keyboard report per poll including releases, and emits up to 20 keyboard transitions plus pointer motion and a tap pair (23 slots out of 32 supplied by the core). It includes neither a firmware blob nor the temporary loader.

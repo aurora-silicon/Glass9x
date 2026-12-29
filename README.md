@@ -28,14 +28,14 @@ One shared x86 stack serves all three Windows editions on `unified-windows`. Mu'
 | :--- | :--- | :--- |
 | [`aurora-silicon/Glass9x`](https://github.com/aurora-silicon/Glass9x/tree/unified-windows) *(this repo)* | **`unified-windows`** | Shared Windows 95 OSR2, 98 FE/SE, and Me guest drivers, diagnostics, desktop helpers, G9R1 graphics converters, native panel minidriver, and ARM64 firmware overlays |
 | [`aurora-silicon/aura`](https://github.com/aurora-silicon/aura/tree/unified-windows) | **`unified-windows`** | EL2 bootloader, hardware handoff, volatile boot/proxy transport, and EL2 SMC power service (`CSM_SMC=1`, `hv_csm_smc.c`) |
-| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** *(J516c desktop uses `b74d4ae8`)* | Project Mu UEFI firmware and [AuroraCsm](https://github.com/aurora-silicon/mu/tree/b74d4ae8663e7285572f005f0f6b9e4f8d8c3594/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) legacy BIOS / x86 PC platform |
+| [`aurora-silicon/mu`](https://github.com/aurora-silicon/mu/tree/unified-windows) | **`unified-windows`** *(J516c desktop uses `f868b59b`)* | Project Mu UEFI firmware and [AuroraCsm](https://github.com/aurora-silicon/mu/tree/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) legacy BIOS / x86 PC platform |
 | [`aurora-silicon/Glass`](https://github.com/aurora-silicon/Glass/tree/unified-windows) | **`unified-windows`** | Windows 11 ARM64 drivers (`AppleAgxWddm`, `AppleBcmWifi`, DCP/RTKit/DART portable cores compiled verbatim — never vendored — by Glass9x ARM64 overlays) |
 | [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa/tree/unified-windows) | **`unified-windows`** | Offline shader compiler (`mesa_clc`, G15C CODE/USC/loader templates) used to build the optional J516c G9R1 AGX compute shader |
 | [`aurora-silicon/GlassXP`](https://github.com/aurora-silicon/GlassXP) | — | Sibling project for Windows 2000, XP (x86/x64), and Server 2003 (NT 5 family) |
 | [`aurora-silicon/Glass7`](https://github.com/aurora-silicon/Glass7) | — | Sibling project for Windows Vista SP2 and Windows 7 SP1 (NT 6.0/6.1) |
 
 > [!NOTE]
-> The [J516c desktop build](patches/win9x/README.md) exports a pinned public Mu tree, applies the volatile disk, BIOS, VGA, input and power changes here, then composes the edition-specific overlay. Wireless and touch firmware, Windows media and test profiles stay private. Use a disposable RAM disk and keep storage disabled. See [offline checkpoint recovery](tools/win9x/checkpoint.md) before rebooting.
+> The [J516c desktop build](patches/win9x/README.md) verifies a pinned Mu desktop export for each edition and adds the guest and board adapters. Aura owns the SMC fan controls. Wireless and touch firmware, Windows media and test profiles stay private. Use a disposable RAM disk and keep storage disabled. See [offline checkpoint recovery](tools/win9x/checkpoint.md) before rebooting.
 
 ---
 
@@ -126,14 +126,14 @@ The guest tools share the same virtual PC hardware and bounded guest contracts �
 | **Mode `12h` Palette Repair** | [`drivers/palette/`](drivers/palette/README.md) | `G9XPAL.DRV` |
 | **Native Panel Lab (Opt-in)** | [`drivers/display/panel/`](drivers/display/panel/README.md) | `G9PANEL.DRV`, `G9DPI.EXE`, `G9SIZE.EXE`, `HDTEST.EXE` |
 | **3D / 2D Graphics Converters** | [`drivers/graphics/`](drivers/graphics/README.md) | `G9XGPU.DLL`, `G9XGL.DLL`, `G9XD3D.DLL`, `OPENGL32.DLL`, `DDRAW.DLL` + 10 clients and two optional compatibility tools |
-| **Keyboard & Pointer Input** | [`drivers/input/`](drivers/input/README.md) | `G9XINPT.EXE`, `auroracsm-mtp-keys.patch` |
+| **Keyboard & Pointer Input** | [`drivers/input/`](drivers/input/README.md) | `G9XINPT.EXE`, Mu legacy MTP input |
 | **Trackpad Scroll & Settings** | [`drivers/trackpad/`](drivers/trackpad/README.md) | `G9XSCRL.EXE`, `run_e2e.py` |
-| **Storage (IDE & Persistence)** | [`drivers/storage/`](drivers/storage/README.md) · [`patches/win9x/`](patches/win9x/) | `G9XIDE.COM`, `G9XSTOR.EXE`, `auroracsm-ide-chs-identify.patch`, `ide-bios.patch`, `me-ebda.patch` |
+| **Storage (IDE & Persistence)** | [`drivers/storage/`](drivers/storage/README.md) · [`patches/win9x/`](patches/win9x/) | `G9XIDE.COM`, `G9XSTOR.EXE`, Mu IDE and edition-specific ROM profiles |
 | **USB Diagnostics & Guard** | [`drivers/usb/`](drivers/usb/README.md) | `G9XUSB.EXE` |
-| **SMC Telemetry & Cooling** | [`drivers/smc/`](drivers/smc/README.md) · [`patches/win95/cooling/`](patches/win95/cooling/README.md) | `G9XSMC.EXE`, `restart-power.patch`, `aura-stationary-fans.patch` |
+| **SMC Telemetry & Cooling** | [`drivers/smc/`](drivers/smc/README.md) · [`patches/win95/cooling/`](patches/win95/cooling/README.md) | `G9XSMC.EXE`, Mu power service, Aura fan controls |
 | **APM Acceptance Tools** | [`tools/g9xapm/`](tools/g9xapm/README.md) | `G9XAPM.COM`, `G9XAPM.EXE` |
 | **Wi-Fi Picker & Radio Bridge** | [`drivers/wifi/`](drivers/wifi/README.md) · [`patches/win95/radio/`](patches/win95/radio/README.md) · [`tools/autojoin/`](tools/autojoin/README.md) | `G9XWIFI.EXE`, J516c BCM4388 ARM64 bridge, Keychain auto-join |
-| **Win95 768 MiB & RetroZilla** | [`patches/win95/`](patches/win95/README.md) | `csm_ram.py`, `thermal-poll.patch`, RetroZilla shims, `G9RAM.EXE`, `G9WEB.EXE` |
+| **Win95 768 MiB & RetroZilla** | [`patches/win95/`](patches/win95/README.md) | `csm_ram.py`, RetroZilla shims, `G9RAM.EXE`, `G9WEB.EXE` |
 
 ### Physical J516c Verification Summary
 
@@ -263,7 +263,7 @@ TYPE BUS00.TXT
 | Path | Purpose |
 | :--- | :--- |
 | [`drivers/`](drivers/) | Unified Win9x drivers, diagnostics, and labs: [`display/`](drivers/display/README.md) (+ [`panel/`](drivers/display/panel/README.md)), [`graphics/`](drivers/graphics/README.md) (+ [`agx/`](drivers/graphics/agx/README.md)), [`input/`](drivers/input/README.md), [`palette/`](drivers/palette/README.md), [`smc/`](drivers/smc/README.md), [`storage/`](drivers/storage/README.md), [`trackpad/`](drivers/trackpad/README.md), [`usb/`](drivers/usb/README.md), and [`wifi/`](drivers/wifi/README.md) |
-| [`patches/`](patches/) | Firmware and guest patches: [`patches/win95/`](patches/win95/README.md) (768 MiB RAM, `thermal-poll.patch`, `restart-power.patch`, [`cooling/`](patches/win95/cooling/README.md), [`radio/`](patches/win95/radio/README.md), RetroZilla, auto-join) and [`patches/win9x/`](patches/win9x/) (`ide-bios.patch`, `me-ebda.patch`) |
+| [`patches/`](patches/) | Firmware and guest patches: [`patches/win95/`](patches/win95/README.md) (768 MiB RAM, [`cooling/`](patches/win95/cooling/README.md), [`radio/`](patches/win95/radio/README.md), RetroZilla, auto-join) and [`patches/win9x/`](patches/win9x/) (Mu export and desktop builder) |
 | [`targets/`](targets/) | Sanitized multi-device ADT index ([`adt.json`](targets/adt.json)) and qualified target profiles ([`j516c/target.json`](targets/j516c/target.json)) |
 | [`tools/`](tools/) | Packaging, ADT device selection (`devices.py`, `import_adts.py`), staging, and verification tooling: [`tools/win9x/`](tools/win9x/README.md) (+ [`lab/`](tools/win9x/lab/README.md)), [`tools/g9xapm/`](tools/g9xapm/README.md), [`tools/g9xide/`](tools/g9xide/), [`tools/g9xpci/`](tools/g9xpci/), [`tools/j516c/`](tools/j516c/), [`tools/win95/`](tools/win95/), [`tools/autojoin/`](tools/autojoin/README.md), `stage-win95.py`, and `verify-win95.py` |
 | [`docs/`](docs/) | Multi-device matrix, references, architecture notes, and per-edition hardware/host verification records |

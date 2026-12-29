@@ -1,5 +1,11 @@
 # Working in this repository
 
+## Shared firmware
+
+- Keep BIOS, virtual devices and reusable desktop firmware in Mu. Keep fan control in Aura. This tree owns guest drivers, board adapters and assembly of the client profile. Never import tools or headers from a sibling legacy Glass checkout.
+- Update the Mu commit and SHA-256 of each deterministic `source.json` together. Rebuild each supported export from the exact Git archive and review its file list before changing the pins. Reject modified inputs and test an offline disposable boot before any live hardware session. Keep RAM boot, lab display access, network and cooling opt-in.
+- Record the firmware hashes, guest edition, stage results, thermal samples and shutdown evidence for each physical test. Separate host verification from hardware qualification.
+
 ## Privacy, local assets, and storage safety
 
 - Keep Windows media, keys, firmware, calibration blobs, raw Apple Device Trees, private dumps, DDKs/WDKs, credentials and generated binaries local and outside Git.
