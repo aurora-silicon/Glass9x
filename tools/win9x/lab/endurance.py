@@ -478,23 +478,25 @@ def verified_cooldown_poll(
     samples: list[PowerSample], idx: int, episode: int,
     exits: list[ConsoleEvent], restart_offsets: list[int], min_times: list[float],
 ) -> bool:
-    """Recognize the release poll between confirmed boost and automatic mode."""
+    """Recognize the release poll before automatic mode or immediate reacquisition."""
     if idx < 2 or not 1 <= episode <= len(exits):
         return False
-    boost, transition, auto = samples[idx - 2:idx + 1]
+    boost, transition, following = samples[idx - 2:idx + 1]
     # Aura reads modes before boost_step(). On an explicit cooldown release
     # that read is still manual, but the boost flag has already cleared.
     # The next poll can already be warm again. A missing policy alone says
     # nothing about ownership, so require both tachometers and Aura's ack.
     if not (
-        boost.mask & 8 and boost.fan == 2 and boost.hot_valid and boost.hot <= 650
+        boost.mask & 8 and boost.fan == 2 and boost.hot_valid
+        # After dense logging ends, the previous heartbeat may predate cooldown.
+        and (boost.hot <= 650 or (transition.seq >= 180 and transition.seq > boost.seq + 2))
         and transition.mask == 0x3F7 and transition.fan == 0
         and transition.hot_valid and transition.hot <= 650
         and 0 < transition.max0 <= 8000 and 0 < transition.max1 <= 8000
         and transition.rpm0 * 10 >= transition.max0 * 8
         and transition.rpm1 * 10 >= transition.max1 * 8
-        and auto.seq == transition.seq + 2
-        and not any(boost.offset < off <= auto.offset for off in restart_offsets)
+        and following.seq == transition.seq + 2
+        and not any(boost.offset < off <= following.offset for off in restart_offsets)
     ):
         return False
     event = exits[episode - 1]
@@ -943,6 +945,18 @@ def verify_capture(
         # Boost episode and takeover tracking.
         if waking and takeover_occurred:
             boost_reacquired_after_takeover = True
+        # Immediate readback can release on a cool poll and allow a fresh
+        # acquisition on the very next poll. Both publish an unknown policy.
+        # Split on serial evidence so a missing confirmation cannot hide it.
+        if (in_boost and is_acquire and idx >= 2 and samples[idx - 2].fan == 2
+                and samples[idx - 1].fan == 0 and samples[idx - 1].hot_valid
+                and samples[idx - 1].hot <= 650):
+            record(f"release.cooldown_before_acquire_{s.seq}",
+                   verified_cooldown_poll(samples, idx, boost_episodes, fan_exits,
+                                          restart_offsets, seq_min_times),
+                   "release", "expected a confirmed cooldown before reacquisition")
+            in_boost = False
+            cooldown_candidates += 1
         if is_boost_or_acquire:
             if takeover_occurred:
                 boost_reacquired_after_takeover = True
