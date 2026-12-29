@@ -37,7 +37,7 @@ The default build uses the manual picker. The [optional Keychain boot profile](.
 
 Follow the [public Mu export recipe](../../win9x/README.md) to create
 the temporary disk transport, guest restart, SMC and input hooks from
-Mu `f868b59b`. Pass the exported AuroraCsm directory to `--csm`.
+Mu `bfcc66a7`. Pass the exported AuroraCsm directory to `--csm`.
 The library-only command works without these hooks. Keep every wireless
 firmware package paired with the image digest in its own overlay.
 
@@ -49,7 +49,7 @@ before the firmware parks. A successful in-guest reboot keeps the GPU live.
 
 ## Power across guest restarts
 
-With `--csm` the builder applies [restart-power.patch](https://github.com/aurora-silicon/mu/blob/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Tools/LegacyCsm/restart-power.patch)
+With `--csm` the builder applies [restart-power.patch](https://github.com/aurora-silicon/mu/blob/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6/Tools/LegacyCsm/restart-power.patch)
 after the radio hooks. During a single-vCPU restart of the volatile HDD,
 keep the parent firmware's sampling timer and SMC session alive. Disabling
 TSO in the retiring machine's destructor also ends the Aura power session.
@@ -71,4 +71,4 @@ python3 -B patches/win95/radio/build.py "$GLASS" "$FIRMWARE" "$OUT/me" --csm "$C
 (cd "$OUT/me" && shasum -a 256 -c evidence.sha256)
 ~~~
 
-Both profiles use a 1008 MiB RAM disk with a matching dirty bitmap. Serve `win98.hdd` and `win98.iso` for 98 or `winme.hdd` and `winme.iso` for Me. Mu prepares [the enlarged EBDA](https://github.com/aurora-silicon/mu/blob/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Tools/LegacyCsm/win9x/disk.py) for Me. Its EBIOS driver failed at startup on the original 1 KiB layout. The patch reserves the whole page below VGA memory, updates the BIOS memory reports and makes IRQ12 read the segment from the BIOS data area. The exporter also installs the IDE BIOS handler on both 98 and Me. It checks the original 8 KiB ROM against the NASM source, assembles the new image, repairs the checksum and regenerates the embedded bytes. Do not mix a 98 or 95 ROM with the Me overlay. Apply each overlay to its own clean scratch tree, including the ROM subdirectory. Follow the firmware rebuild, storage and radio checks above.
+Both profiles use a 1008 MiB RAM disk with a matching dirty bitmap. Serve `win98.hdd` and `win98.iso` for 98 or `winme.hdd` and `winme.iso` for Me. Mu prepares [the enlarged EBDA](https://github.com/aurora-silicon/mu/blob/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6/Tools/LegacyCsm/win9x/disk.py) for Me. Its EBIOS driver failed at startup on the original 1 KiB layout. The patch reserves the whole page below VGA memory, updates the BIOS memory reports and makes IRQ12 read the segment from the BIOS data area. The exporter also installs the IDE BIOS handler on both 98 and Me. It checks the original 8 KiB ROM against the NASM source, assembles the new image, repairs the checksum and regenerates the embedded bytes. Do not mix a 98 or 95 ROM with the Me overlay. Apply each overlay to its own clean scratch tree, including the ROM subdirectory. Follow the firmware rebuild, storage and radio checks above.

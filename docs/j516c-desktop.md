@@ -49,7 +49,7 @@ done
 
 Earlier 98 SE attempts retained the files while losing live power telemetry.
 The guest shutdown path closed the power service and the TSO teardown also
-released it. The [Mu restart handler](https://github.com/aurora-silicon/mu/blob/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Tools/LegacyCsm/restart-power.patch)
+released it. The [Mu restart handler](https://github.com/aurora-silicon/mu/blob/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6/Tools/LegacyCsm/restart-power.patch)
 keeps the service active across the in-place reset. Require advancing samples
 and a comparable Windows battery reading on both sides of the reset.
 

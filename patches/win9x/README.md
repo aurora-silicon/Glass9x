@@ -1,6 +1,6 @@
 # J516c temporary desktop build
 
-The shared build starts from public [Mu f868b59b](https://github.com/aurora-silicon/mu/commit/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de).
+The shared build starts from public [Mu bfcc66a7](https://github.com/aurora-silicon/mu/commit/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6).
 Use a disposable checkout at that commit, including its submodules and
 build prerequisites. Never install this image to flash or copy this boot
 manager into a general-purpose firmware build. It selects the temporary CSM
@@ -8,7 +8,7 @@ path with Secure Boot disabled. The J516c hardware profile must disable
 all five ANS storage flags. The operating system runs on a RAM copy.
 
 The [exporter](volatile.py) reads committed objects with `git archive`,
-runs [Mu’s desktop exporter](https://github.com/aurora-silicon/mu/blob/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Tools/LegacyCsm/export.py) and verifies both ROMs with NASM.
+runs [Mu’s desktop exporter](https://github.com/aurora-silicon/mu/blob/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6/Tools/LegacyCsm/export.py) and verifies both ROMs with NASM.
 The pinned SHA-256 of `source.json` authenticates the selected guest and all
 exported sources and tools. Recreate the export if any file changes.
 Mu supplies the common VM86 and IDE fixes. The explicit Win9x profile adds
@@ -41,7 +41,7 @@ python3 -B drivers/graphics/compile_g15c.py "$MESA_NATIVE_TOOLS" "$PRIVATE/g15c"
 python3 -B "$AGX/firmware/build.py" "$GLASS" "$PRIVATE/engine/arm64" \
   "$PRIVATE/g15c" "$PRIVATE/hardware"
 
-test "$(git -C "$FRESH_MU" rev-parse HEAD)" = f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de
+test "$(git -C "$FRESH_MU" rev-parse HEAD)" = bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6
 test -z "$(git -C "$FRESH_MU" status --porcelain)"
 python3 -B patches/win9x/desktop.py "$PRIVATE/base" "$GLASS" "$RADIO" \
   "$PRIVATE/hardware/gpu.lib" "$PRIVATE/$guest" --guest "$guest" --compare --offline

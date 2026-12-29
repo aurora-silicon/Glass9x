@@ -10,7 +10,7 @@ Mu includes the [IDE geometry fix](https://github.com/aurora-silicon/mu/commit/f
 
 ## Protected-mode IDE on the installed 98 SE and Me desktops
 
-The [Mu export](../../patches/win9x/README.md) also applies the [BIOS disk overlay](https://github.com/aurora-silicon/mu/blob/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Tools/LegacyCsm/win9x/disk.py). With zero in the CMOS hard disk type, IOS skipped the primary disk. Filling in the geometry alone exposed a second failure. ESDI_506 issued a BIOS read and could not associate that read with the ATA ports because the hypercall read directly from the image.
+The [Mu export](../../patches/win9x/README.md) also applies the [BIOS disk overlay](https://github.com/aurora-silicon/mu/blob/bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6/Tools/LegacyCsm/win9x/disk.py). With zero in the CMOS hard disk type, IOS skipped the primary disk. Filling in the geometry alone exposed a second failure. ESDI_506 issued a BIOS read and could not associate that read with the ATA ports because the hypercall read directly from the image.
 
 Only when booting the 1008 MiB HDD with 32 logical heads and 63 sectors per track, the overlay advertises type 47 using the ATA geometry (2048/16/63) and installs a ROM INT 13h entry. A single-sector CHS read on 98 SE or a 16-byte extended read packet on Me issues READ SECTORS to the primary master. Both pass through the existing PIO model. The regular BIOS handler still handles other drives, unsupported packet layouts, bulk requests and writes. The 504 MiB Windows 95 profile is unchanged.
 

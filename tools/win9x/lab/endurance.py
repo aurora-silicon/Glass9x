@@ -786,7 +786,7 @@ def verify_capture(
     midrun_hot_takeovers = 0
     cooldown_candidates = 0
     takeover_seqs: list[int] = []
-    fan_exits = [e for e in console_events if e.kind in ("release_verified", "controller_takeover")
+    fan_exits = [e for e in console_events if e.kind == "release_verified"
                  and e.ts not in canceled_wakes.values()]
 
     prev_guard = 0
@@ -1242,10 +1242,10 @@ def verify_capture(
         )
 
     # Boost ownership <-> Aura console release / takeover reconciliation.
-    expected_final_release = 1 if in_boost_at_end else 0
+    # A takeover stops further acquisitions. Only the subsequent readback
+    # proves release of both fans and any shared test key.
     release_reconciled = (
-        len(c_rel_ok) + len(c_takeover) == boost_episodes + len(canceled_wakes)
-        and len(c_rel_ok) >= expected_final_release + len(canceled_wakes)
+        len(c_rel_ok) == boost_episodes + len(canceled_wakes)
         and len(c_takeover) >= midrun_hot_takeovers
         and len(c_takeover) <= 1
     )
@@ -1261,7 +1261,9 @@ def verify_capture(
     )
     # A takeover disables further writes for the session. At low temperatures
     # the serial policy alone cannot distinguish it from an ordinary cooldown.
-    if c_takeover and console_events[-1].kind != "controller_takeover":
+    if c_takeover and [e.kind for e in console_events[-2:]] != [
+        "controller_takeover", "release_verified"
+    ]:
         boost_reacquired_after_takeover = True
     record(
         "release.no_reacquire_after_takeover",

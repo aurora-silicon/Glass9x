@@ -11,11 +11,11 @@ import tarfile
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-PIN = "f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de"
+PIN = "bfcc66a7c7e310ee66ebb27dbb039bea4c8b48d6"
 RECEIPTS = {
-    "win95": "938bef554de94c78d106bb52620131d0ac73350a5440083a4f94ea5c6287fdd5",
-    "win98": "c70078ab0c536f9bee82346afcccd5fa1f6ad02f29550a71c071ddef5fd24376",
-    "winme": "44767f82f6b5b5631e6b5aac61dc2db683a247a493800febf7eec4589baa122b"
+    "win95": "511cd1f95a018de3082383fbee3d37a52ac3ff53ad4aa06e004a3f7c517c4d49",
+    "win98": "07d5eb3328b289670ac0896c573f9126e9bcf7f9741e1a8ab241f8096e2ae4bf",
+    "winme": "e604808942e9f91aa05a0423660bf5165dcd4172ab3ed98286bda1bbcf4e4763"
 }
 PKG = Path("Silicon/Apple/AppleSiliconPkg")
 CSM = PKG / "Application/AuroraCsm"
