@@ -814,6 +814,8 @@ def verify_capture(
     # A terminal SMC event cannot describe an earlier delayed relock.
     c_takeover = [e for e in console_events if e.kind == "controller_takeover"]
     last_control = max((i for i, s in enumerate(samples) if s.fan != 1), default=-1)
+    last_boost = max((i for i, s in enumerate(samples) if s.mask & 8 and s.fan == 2), default=-1)
+    ambiguous_relock = False
 
     prev_guard = 0
     prev_seq: int | None = None
@@ -971,12 +973,11 @@ def verify_capture(
                 and cooldown_transition(samples[idx - 2], samples[idx - 1])):
             auto_next = idx + 1 < len(samples) and samples[idx + 1].fan == 1
             if auto_next and not (c_takeover and idx == last_control):
-                # Relock remained pending until auto. A confirmation from
-                # the earlier cool poll cannot prove this later transition.
-                event = fan_exits[boost_episodes - 1] if boost_episodes <= len(fan_exits) else None
-                record(f"release.delayed_relock_{s.seq}",
-                       event is not None and event.ts is not None and event.ts >= seq_min_times[idx + 1],
-                       "release", "expected confirmation at return to automatic mode")
+                # A truncated takeover can have the very same timestamps
+                # and samples as a delayed relock. Only a later verified
+                # boost rules out takeover, which permanently disables it.
+                if last_boost <= idx:
+                    ambiguous_relock = True
             else:
                 record(f"release.cooldown_before_acquire_{s.seq}",
                        verified_cooldown_poll(samples, idx, boost_episodes, fan_exits,
@@ -1292,7 +1293,8 @@ def verify_capture(
     # A takeover stops further acquisitions. Only the subsequent readback
     # proves release of both fans and any shared test key.
     release_reconciled = (
-        len(c_rel_ok) == boost_episodes + len(canceled_wakes)
+        not ambiguous_relock
+        and len(c_rel_ok) == boost_episodes + len(canceled_wakes)
         and len(c_takeover) >= midrun_hot_takeovers
         and len(c_takeover) <= 1
     )
@@ -1303,7 +1305,8 @@ def verify_capture(
         (
             f"boost_episodes={boost_episodes} in_boost_at_end={in_boost_at_end} "
             f"midrun_hot_takeovers={midrun_hot_takeovers} cooldown_candidates={cooldown_candidates} "
-            f"console_release_verified={len(c_rel_ok)} console_takeovers={len(c_takeover)}"
+            f"console_release_verified={len(c_rel_ok)} console_takeovers={len(c_takeover)} "
+            f"ambiguous_relock={ambiguous_relock}"
         ),
     )
     # A takeover disables further writes for the session. At low temperatures
@@ -1319,7 +1322,9 @@ def verify_capture(
         f"boost_reacquired_after_takeover={boost_reacquired_after_takeover}",
     )
 
-    if len(c_rel_ok) >= 1 and in_boost_at_end:
+    if not release_reconciled:
+        release_outcome = "unconfirmed"
+    elif len(c_rel_ok) >= 1 and in_boost_at_end:
         release_outcome = "verified_explicit_release"
     elif len(c_takeover) >= 1 and final_close_ok:
         release_outcome = "smc_reclaimed_system_mode"
@@ -1333,7 +1338,7 @@ def verify_capture(
     if require_release_verified:
         record(
             "release.explicit_verified_required",
-            len(c_rel_ok) >= 1,
+            release_reconciled and len(c_rel_ok) >= 1,
             "release",
             f"console_release_verified={len(c_rel_ok)} outcome={release_outcome}",
         )
