@@ -42,7 +42,7 @@ The library-only command works without these hooks. Keep every wireless
 firmware package paired with the image digest in its own overlay.
 
 Use the supervised stationary-fan mode in Aura
-`a9c625686aff9030ed83c064e77932f8947e27eb`. See the
+`04149b730ff4ec393541b5bcbbbebb3ef9db1e79`. See the
 [cooling procedure](../cooling/README.md) for the build options and checks.
 When AGX is attached, a failed checkpoint requests GPU shutdown
 before the firmware parks. A successful in-guest reboot keeps the GPU live.

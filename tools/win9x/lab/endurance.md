@@ -145,7 +145,7 @@ explicitly checked fail-closed before producing a `PASS` verdict.
 - **FM-13: Premature boost acquisition during cold spin-up**: Aura attempts to
   set manual mode while either rotor is below `1,000 RPM`, or immediately on
   the first poll above `1,000 RPM` without the 1-poll deferral required by
-  [Aura’s supervised fan policy](https://github.com/aurora-silicon/aura/blob/a9c625686aff9030ed83c064e77932f8947e27eb/docs/windows-csm-smc.md).
+  [Aura’s supervised fan policy](https://github.com/aurora-silicon/aura/blob/04149b730ff4ec393541b5bcbbbebb3ef9db1e79/docs/windows-csm-smc.md).
   - *Detection*: Track cold-start slow-fan state (`hot >= 75.0 °C` with
     `rpm0 < 1000` or `rpm1 < 1000`, or invalid tach/max bits before ownership).
     Fail closed if `fan=2` or unexplained `mask=3F7/fan=0` occurs while `< 1000 RPM`, or

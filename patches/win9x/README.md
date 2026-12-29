@@ -52,7 +52,7 @@ cp -R "$PRIVATE/$guest/overlay/." \
 ~~~
 
 Use the [SMC and cooling instructions](../win95/cooling/README.md)
-for Aura `a9c625686aff9030ed83c064e77932f8947e27eb`. Check the target, firmware digest, storage
+for Aura `04149b730ff4ec393541b5bcbbbebb3ef9db1e79`. Check the target, firmware digest, storage
 flags, service ABI and a successful close before reusing the proxy.
 Keep the two boot modes separate.
 
