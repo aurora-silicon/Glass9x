@@ -810,6 +810,10 @@ def verify_capture(
     takeover_seqs: list[int] = []
     fan_exits = [e for e in console_events if e.kind == "release_verified"
                  and e.ts not in canceled_wakes.values()]
+    # Aura disables acquisition for the rest of the session on takeover.
+    # A terminal SMC event cannot describe an earlier delayed relock.
+    c_takeover = [e for e in console_events if e.kind == "controller_takeover"]
+    last_control = max((i for i, s in enumerate(samples) if s.fan != 1), default=-1)
 
     prev_guard = 0
     prev_seq: int | None = None
@@ -961,16 +965,25 @@ def verify_capture(
             boost_reacquired_after_takeover = True
         # Immediate readback can release on a cool poll and allow a fresh
         # acquisition on the very next poll. Both publish an unknown policy.
-        # Split on serial evidence so a missing confirmation cannot hide it.
+        # The next automatic sample can mean either a delayed relock or
+        # an immediate SMC takeover of the newly acquired fans.
         if (in_boost and is_acquire and idx >= 2
-                and cooldown_transition(samples[idx - 2], samples[idx - 1])
-                and not (idx + 1 < len(samples) and samples[idx + 1].fan == 1)):
-            record(f"release.cooldown_before_acquire_{s.seq}",
-                   verified_cooldown_poll(samples, idx, boost_episodes, fan_exits,
-                                          restart_offsets, seq_min_times),
-                   "release", "expected a confirmed cooldown before reacquisition")
-            in_boost = False
-            cooldown_candidates += 1
+                and cooldown_transition(samples[idx - 2], samples[idx - 1])):
+            auto_next = idx + 1 < len(samples) and samples[idx + 1].fan == 1
+            if auto_next and not (c_takeover and idx == last_control):
+                # Relock remained pending until auto. A confirmation from
+                # the earlier cool poll cannot prove this later transition.
+                event = fan_exits[boost_episodes - 1] if boost_episodes <= len(fan_exits) else None
+                record(f"release.delayed_relock_{s.seq}",
+                       event is not None and event.ts is not None and event.ts >= seq_min_times[idx + 1],
+                       "release", "expected confirmation at return to automatic mode")
+            else:
+                record(f"release.cooldown_before_acquire_{s.seq}",
+                       verified_cooldown_poll(samples, idx, boost_episodes, fan_exits,
+                                              restart_offsets, seq_min_times),
+                       "release", "expected a confirmed cooldown before reacquisition")
+                in_boost = False
+                cooldown_candidates += 1
         if is_boost_or_acquire:
             if takeover_occurred:
                 boost_reacquired_after_takeover = True
@@ -991,10 +1004,11 @@ def verify_capture(
                 if cool_streak_start_t is not None
                 else (t_cur - prev_t)
             )
-            if (s.hot_valid and s.hot <= 650 and (cool_span >= 16.0 or s.seq >= 180)) or (
-                s.hot_valid and verified_cooldown_poll(
-                    samples, idx, boost_episodes, fan_exits, restart_offsets, seq_min_times
-                )
+            terminal_takeover = c_takeover and idx == last_control + 1
+            if not terminal_takeover and s.hot_valid and (
+                (s.hot <= 650 and (cool_span >= 16.0 or s.seq >= 180))
+                or verified_cooldown_poll(samples, idx, boost_episodes, fan_exits,
+                                           restart_offsets, seq_min_times)
             ):
                 cooldown_candidates += 1
             else:
@@ -1183,7 +1197,6 @@ def verify_capture(
     # Console events and release / cold-spinup cross-checks.
     c_spinup = [e for e in console_events if e.kind == "spinup_deferred"]
     c_disarm = [e for e in console_events if e.kind == "boost_disarmed"]
-    c_takeover = [e for e in console_events if e.kind == "controller_takeover"]
     c_rel_ok = [e for e in console_events if e.kind == "release_verified"]
     c_rel_bad = [e for e in console_events if e.kind == "release_unconfirmed"]
 
