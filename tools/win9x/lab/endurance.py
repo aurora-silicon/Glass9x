@@ -474,6 +474,20 @@ def verified_fan_wakes(
     return waking, canceled
 
 
+def cooldown_transition(boost: PowerSample, transition: PowerSample) -> bool:
+    """Exclude a ramp dip. Cooldown needs sustained cold and both rotors at speed."""
+    return (
+        boost.mask & 8 and boost.fan == 2 and boost.hot_valid
+        # A sparse heartbeat may predate the entire cooldown.
+        and (boost.hot <= 650 or (transition.seq >= 180 and transition.seq > boost.seq + 2))
+        and transition.mask == 0x3F7 and transition.fan == 0
+        and transition.hot_valid and transition.hot <= 650
+        and 0 < transition.max0 <= 8000 and 0 < transition.max1 <= 8000
+        and transition.rpm0 * 10 >= transition.max0 * 8
+        and transition.rpm1 * 10 >= transition.max1 * 8
+    )
+
+
 def verified_cooldown_poll(
     samples: list[PowerSample], idx: int, episode: int,
     exits: list[ConsoleEvent], restart_offsets: list[int], min_times: list[float],
@@ -481,28 +495,28 @@ def verified_cooldown_poll(
     """Recognize the release poll before automatic mode or immediate reacquisition."""
     if idx < 2 or not 1 <= episode <= len(exits):
         return False
-    boost, transition, following = samples[idx - 2:idx + 1]
+    following = samples[idx]
+    # Relock can consume a second unknown-policy poll. Its temperature
+    # may rise before the controller reports automatic mode.
+    start = idx - 1
+    if (idx >= 3 and samples[start].fan == 0 and samples[start - 1].fan == 0
+            and samples[start].seq == samples[start - 1].seq + 2):
+        start -= 1
+    boost, transition = samples[start - 1:start + 1]
     # Aura reads modes before boost_step(). On an explicit cooldown release
     # that read is still manual, but the boost flag has already cleared.
     # The next poll can already be warm again. A missing policy alone says
     # nothing about ownership, so require both tachometers and Aura's ack.
     if not (
-        boost.mask & 8 and boost.fan == 2 and boost.hot_valid
-        # After dense logging ends, the previous heartbeat may predate cooldown.
-        and (boost.hot <= 650 or (transition.seq >= 180 and transition.seq > boost.seq + 2))
-        and transition.mask == 0x3F7 and transition.fan == 0
-        and transition.hot_valid and transition.hot <= 650
-        and 0 < transition.max0 <= 8000 and 0 < transition.max1 <= 8000
-        and transition.rpm0 * 10 >= transition.max0 * 8
-        and transition.rpm1 * 10 >= transition.max1 * 8
-        and following.seq == transition.seq + 2
+        cooldown_transition(boost, transition)
+        and following.seq == samples[idx - 1].seq + 2
         and not any(boost.offset < off <= following.offset for off in restart_offsets)
     ):
         return False
     event = exits[episode - 1]
     return (
         event.kind == "release_verified" and event.ts is not None
-        and event.ts >= min_times[idx - 1]
+        and event.ts >= min_times[start]
         and all(e.kind == "release_verified" for e in exits[:episode - 1])
     )
 
@@ -948,9 +962,9 @@ def verify_capture(
         # Immediate readback can release on a cool poll and allow a fresh
         # acquisition on the very next poll. Both publish an unknown policy.
         # Split on serial evidence so a missing confirmation cannot hide it.
-        if (in_boost and is_acquire and idx >= 2 and samples[idx - 2].fan == 2
-                and samples[idx - 1].fan == 0 and samples[idx - 1].hot_valid
-                and samples[idx - 1].hot <= 650):
+        if (in_boost and is_acquire and idx >= 2
+                and cooldown_transition(samples[idx - 2], samples[idx - 1])
+                and not (idx + 1 < len(samples) and samples[idx + 1].fan == 1)):
             record(f"release.cooldown_before_acquire_{s.seq}",
                    verified_cooldown_poll(samples, idx, boost_episodes, fan_exits,
                                           restart_offsets, seq_min_times),
