@@ -49,8 +49,8 @@ done
 
 Earlier 98 SE attempts retained the files while losing live power telemetry.
 The guest shutdown path closed the power service and the TSO teardown also
-released it. The [restart patch](https://github.com/aurora-silicon/Glass9x/blob/fec1c2dc47fe22f687b453295f761f7db4d468dc/patches/win95/restart-power.patch) keeps
-the service active across the in-place reset. Require advancing samples
+released it. The [Mu restart handler](https://github.com/aurora-silicon/mu/blob/f868b59b1eaf0139c66b9bb896fa5cf1a0cae5de/Tools/LegacyCsm/restart-power.patch)
+keeps the service active across the in-place reset. Require advancing samples
 and a comparable Windows battery reading on both sides of the reset.
 
 ## Original CPU graphics baseline
@@ -162,11 +162,11 @@ and retain the manifest. Verify that all five library hashes resolve to
 Do this only on a fresh scratch copy. The converters implement a subset of the
 standard API and replacing DLLs can break programs that need missing exports.
 
-Apply the retained-power change to each staged source copy. Use the
-[G15C attachment procedure](../drivers/graphics/agx/firmware/) and apply the
-[cooling patch](../patches/win95/cooling/) after attachment. Use the matching
-Aura patch with the optional supervised boost. Keep the five storage options
-off, the source disk read-only and guest uploads disabled.
+Use the [desktop builder](../patches/win9x/README.md) for each edition.
+It applies Mu’s restart handler, attaches the G15C renderer and installs the
+cooling guard. Build the [paired Aura revision](../patches/win95/cooling/README.md#paired-aura-change-and-remaining-limits)
+with boost enabled only for supervised J516c runs. Keep all five storage
+options off, the source disk read-only and guest uploads disabled.
 
 ~~~sh
 python3 -B tools/win9x/lab/graphics.py --require-clients --j516c-agx compare \
