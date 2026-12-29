@@ -188,13 +188,12 @@ explicitly checked fail-closed before producing a `PASS` verdict.
   - *Detection*: Require final `[CSM-POWER] close ack=1`, zero `[CSM-POWER]`
     samples after close or manual `|` release, and zero `[TEMP] Snapshot
     failure` markers.
-- **FM-17: Boost active without corresponding Aura release or takeover**: Serial
-  shows `fan=2` (or `mask=3F7` acquisition), but `console.log` is empty,
-  truncated, or lacks the matching `HV: CSM fan release verified` (for end-of-
-  session or `<= 65 °C` cooldown release) or `HV: CSM fan boost ended by SMC`
-  (for mid-run hot exit from `fan=2` to `fan=1`).
-  - *Detection*: Match every boost episode's exit path between serial telemetry
-    and Aura `console.log` event counts.
+- **FM-17. Missing release confirmation.** Match each boost episode and each
+  canceled wake to one `HV: CSM fan release verified` event. A full or partial
+  `HV: CSM fan boost ended by SMC` marker must be followed by the final release
+  confirmation. A confirmation from an earlier episode cannot cover it.
+  Mu retains stopped and transitioning fan samples after sequence 180 so the
+  checker can still verify both tachometers during late wakes.
   - **Cooldown between samples**. Aura reads the fan modes before
     `boost_step()` releases the fans. The release poll can report
     `mask=3F7 fan=0` with both fans still at speed, followed two seconds
