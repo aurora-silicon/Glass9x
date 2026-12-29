@@ -62,7 +62,7 @@ and attach. That profile keeps the CPU rasterizer for Windows.
 
 For the supervised thermal profile, apply the
 [workload guard](../../../../patches/win95/cooling/) after attachment.
-Build the [paired Aura service](https://github.com/aurora-silicon/aura/blob/a98efeca8d666b60caea5e3e8f16db91301a548a/docs/windows-csm-smc.md) at `a98efeca8d666b60caea5e3e8f16db91301a548a`. Verify both power
+Build the [paired Aura service](https://github.com/aurora-silicon/aura/blob/a9c625686aff9030ed83c064e77932f8947e27eb/docs/windows-csm-smc.md) at `a9c625686aff9030ed83c064e77932f8947e27eb`. Verify both power
 and console logs after each session with `tools/win9x/lab/cooling.py`.
 
 Build the selected overlay in a disposable Mu tree from the [pinned Mu export](../../../../patches/win9x/README.md) and the matching edition's radio firmware.

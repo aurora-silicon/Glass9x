@@ -165,7 +165,7 @@ python3 -B patches/win95/cooling/verify_cooling.py --source "$BASE" \
 
 ## Paired Aura change and remaining limits
 
-Use [Aura’s SMC implementation](https://github.com/aurora-silicon/aura/blob/a98efeca8d666b60caea5e3e8f16db91301a548a/docs/windows-csm-smc.md) at `a98efeca8d666b60caea5e3e8f16db91301a548a`. Build `WINDOWS=1 RELEASE=1 CSM_SMC=1` for telemetry. Add `CSM_BOOST=1` only during supervised J516c tests and verify return to automatic control before reboot. The base version disabled boost when either
+Use [Aura’s SMC implementation](https://github.com/aurora-silicon/aura/blob/a9c625686aff9030ed83c064e77932f8947e27eb/docs/windows-csm-smc.md) at `a9c625686aff9030ed83c064e77932f8947e27eb`. Build `WINDOWS=1 RELEASE=1 CSM_SMC=1` for telemetry. Add `CSM_BOOST=1` only during supervised J516c tests and verify return to automatic control before reboot. The base version disabled boost when either
 rotor was stopped. A first fix that waited for any nonzero reading still
 ran into a rejected mode command during cold spin-up. The revised version
 defers acquisition while either fan is below 1,000 RPM and waits through
