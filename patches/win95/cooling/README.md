@@ -2,7 +2,7 @@
 
 Narrowly safe in-place patcher for staged `AuroraCsmUefiHost.c` overlays on
 J516c (MacBook Pro M3 Max, `T6031` board `0x46`) builds that already include
-`thermal-poll.patch` and `restart-power.patch` (`retain95`, `retain98`,
+Mu’s thermal polling and restart hooks (`retain95`, `retain98`,
 `retainme`, and `agx*` siblings).
 
 See [FAILURE_MODES.md](FAILURE_MODES.md) for the full pre-implementation
@@ -119,18 +119,18 @@ Given valid SoC temperature `Hot` (`BIT4`, `150..1450` deci-°C), define:
 
 ## Usage (Private Build Copies Only)
 
-Run from the `Glass9x` root against **disposable private build copies** of the
+Set `BASE` to a verified [Mu export](../../win9x/README.md). The desktop builder runs the guard automatically. For a manual diagnostic, run from the `Glass9x` root against **disposable private build copies** of the
 staged `AuroraCsmUefiHost.c` (Win95, Win98 SE, and WinMe):
 
 ```sh
 # 1. Dry-run and inspect exact diff before modifying anything
-python3 -B patches/win95/cooling/patch_cooling.py --check --diff \
+python3 -B "$BASE/Tools/LegacyCsm/patch_cooling.py" --check --diff \
     "$BUILD95/overlay/AuroraCsmUefiHost.c" \
     "$BUILD98/overlay/AuroraCsmUefiHost.c" \
     "$BUILDME/overlay/AuroraCsmUefiHost.c"
 
 # 2. Patch staged copies in place (two-phase: validates all before writing any)
-python3 -B patches/win95/cooling/patch_cooling.py \
+python3 -B "$BASE/Tools/LegacyCsm/patch_cooling.py" \
     "$BUILD95/overlay/AuroraCsmUefiHost.c" \
     "$BUILD98/overlay/AuroraCsmUefiHost.c" \
     "$BUILDME/overlay/AuroraCsmUefiHost.c"
@@ -139,7 +139,7 @@ python3 -B patches/win95/cooling/patch_cooling.py \
 Or emit a new file without modifying the input:
 
 ```sh
-python3 -B patches/win95/cooling/patch_cooling.py \
+python3 -B "$BASE/Tools/LegacyCsm/patch_cooling.py" \
     "$STAGED/AuroraCsmUefiHost.c" --output "$OUT/AuroraCsmUefiHost.c"
 ```
 
@@ -155,7 +155,7 @@ EFI timer guards, and all SMC release paths on isolated copies without modifying
 the reference tree:
 
 ```sh
-python3 -B patches/win95/cooling/verify_cooling.py \
+python3 -B patches/win95/cooling/verify_cooling.py --source "$BASE" \
     --artifact "$OUT/cooling-e2e-artifact.json" \
     "$REF95/overlay/AuroraCsmUefiHost.c" \
     "$REF98/overlay/AuroraCsmUefiHost.c" \
@@ -165,8 +165,7 @@ python3 -B patches/win95/cooling/verify_cooling.py \
 
 ## Paired Aura change and remaining limits
 
-Apply [the paired patch](../aura-stationary-fans.patch) to a disposable
-Aura checkout at `32824a70`. The base version disabled boost when either
+Use [Aura’s SMC implementation](https://github.com/aurora-silicon/aura/blob/04149b730ff4ec393541b5bcbbbebb3ef9db1e79/docs/windows-csm-smc.md) at `04149b730ff4ec393541b5bcbbbebb3ef9db1e79`. Build `WINDOWS=1 RELEASE=1 CSM_SMC=1` for telemetry. Add `CSM_BOOST=1` only during supervised J516c tests and verify return to automatic control before reboot. The base version disabled boost when either
 rotor was stopped. A first fix that waited for any nonzero reading still
 ran into a rejected mode command during cold spin-up. The revised version
 defers acquisition while either fan is below 1,000 RPM and waits through
@@ -188,7 +187,7 @@ python3 -B tools/win9x/lab/cooling.py "$SERIAL" "$CONSOLE" > cooling.json
   thermal protection or add an independent hardware watchdog.
 - **Guest timing under heavy throttling**: At Tier 3 (10 ms) and Tier 4 (16 ms)
   the guest runs at ~28.6% / ~20.0% duty cycle (~71 Hz / ~50 Hz input poll).
-  PS/2 input remains drained on every 4 ms slice thanks to `thermal-poll.patch`,
+  PS/2 input remains drained on every 4 ms slice through Mu’s input polling path,
   but Win9x software timings and graphics probe durations will run slower while
   hot (intended thermal trade-off).
 - **J516c hardware observations, 28 December 2026.** The revised Windows 95,

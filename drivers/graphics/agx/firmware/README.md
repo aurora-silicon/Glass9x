@@ -21,7 +21,7 @@ Use the [Glass engine build](../README.md) with an unmodified public Glass
 checkout and the [native Mesa compiler](../../README.md) with matching
 sources. The J516c lab uses Glass commit
 `78315cf42627554afe978f2772367aa3c7eb40d3`, Mesa `ebfe71e46171` and
-Mu `a5c9dcd1a57a61df680bd96b765e914d1770a2ba`. Use LLVM clang, llvm-lib,
+Mu `f7f88f02b73211e4451894990981be99b3d84dab`. Use LLVM clang, llvm-lib,
 llvm-ar, llvm-nm and lld-link. Keep outputs outside the repositories.
 
 The comparison builds used Aurora Mesa `ebfe71e4617165995738b09719e2172923b02c74`
@@ -62,12 +62,10 @@ and attach. That profile keeps the CPU rasterizer for Windows.
 
 For the supervised thermal profile, apply the
 [workload guard](../../../../patches/win95/cooling/) after attachment.
-Build its [paired Aura change](../../../../patches/win95/aura-stationary-fans.patch)
-on commit `32824a70e6eefe831a92e933018c757fff834f4c`. Verify both power
+Build the [paired Aura service](https://github.com/aurora-silicon/aura/blob/04149b730ff4ec393541b5bcbbbebb3ef9db1e79/docs/windows-csm-smc.md) at `04149b730ff4ec393541b5bcbbbebb3ef9db1e79`. Verify both power
 and console logs after each session with `tools/win9x/lab/cooling.py`.
 
-Build the selected overlay in a disposable Mu tree with the existing
-volatile Windows lab patches and the matching edition's radio firmware.
+Build the selected overlay in a disposable Mu tree from the [pinned Mu export](../../../../patches/win9x/README.md) and the matching edition's radio firmware.
 Use `Tools/mu-build j516c --with csm --without storage --with wireless`.
 Check that all five ANS switches are off. Boot through Aura's J516c
 temporary profile with a read-only source image, RAM disk and uploads off.

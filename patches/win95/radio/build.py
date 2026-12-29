@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import struct
 import subprocess
@@ -12,6 +13,8 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2] / "tools/win9x"))
 from devices import backend_args
+sys.path.insert(0, str(HERE.parents[1] / "win9x"))
+from volatile import CSM, TOOLS, verify
 
 LIMIT = 3 * 1024 * 1024
 ROLES = ("firmware", "nvram", "signature", "clm", "txcap", "calibration_msf")
@@ -81,22 +84,13 @@ def build(args):
     for name in ("G9Radio.inc", "G9WebIo.h", "radio.h"):
         shutil.copyfile(HERE / name, overlay / name)
     if args.csm:
+        source = args.csm.resolve().parents[len(CSM.parts) - 1]
+        if source / CSM != args.csm.resolve():
+            raise ValueError("expected AuroraCsm in a verified desktop export")
+        verify(source, args.guest)
         for name in CSM_FILES:
             shutil.copyfile(args.csm / name, overlay / name)
-        # Apply to the copies only. A generic Mu checkout lacks the volatile boot hooks.
-        subprocess.run(["git", "apply", str(HERE / "csm.patch")], cwd=overlay, check=True)
-        # Older lab exports initialized frame capture for the first 45 seconds.
-        # Never start a wireless-capable build with automatic uploads enabled.
-        host = overlay / "AuroraCsmUefiHost.c"
-        text = host.read_text().replace("STATIC BOOLEAN CaptureOff = FALSE;",
-                                        "STATIC BOOLEAN CaptureOff = TRUE;")
-        if text.count("STATIC BOOLEAN CaptureOff = TRUE;") != 1:
-            raise ValueError("unexpected capture policy in CSM")
-        host.write_text(text)
-        # Keep the host SMC session and thermal timer through a guest reboot.
-        subprocess.run(["git", "apply", HERE.parent / "restart-power.patch"], cwd=overlay, check=True)
-        if "G9Startup(H);" not in (overlay / "AuroraCsmUefiHost.c").read_text():
-            raise ValueError("radio patch did not apply in the output directory")
+        runpy.run_path(str(source / TOOLS / "services.py"))["radio"](overlay)
     control = HERE / "control" / "g9_control.c"
     if args.autojoin:
         staged = out / "autojoin"
@@ -108,14 +102,11 @@ def build(args):
 
     select_guest(overlay, args.guest)
     if args.guest in ("win98", "winme"):
-        # Apply the common disk path after Me's IRQ12/EBDA relocation.
-        win9x = HERE.parents[1] / "win9x"
+        # Mu has already assembled the IDE interrupt handler and the Me EBDA.
+        # Keep the matching ROM in standalone radio builds too.
         (overlay / "roms").mkdir()
         for name in ("AuroraCsmBiosRom.h", "roms/csm_bios.asm"):
             shutil.copyfile(args.csm / name, overlay / name)
-        if args.guest == "winme":
-            subprocess.run(["git", "apply", win9x / "me-ebda.patch"], cwd=overlay, check=True)
-        subprocess.run([sys.executable, "-B", win9x / "ide_rom.py", overlay], check=True)
 
     port = out / "port"
     shutil.copytree(HERE / "port", port)

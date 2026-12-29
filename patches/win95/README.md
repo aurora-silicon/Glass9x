@@ -4,22 +4,11 @@ These changes target the English Windows 95 OSR2 4.00.1111 scratch disk on the J
 
 ## Firmware and memory
 
-Run the patch generator on the final AuroraCsm source **after** applying the temporary boot changes. It recognizes the [Mu base](https://github.com/aurora-silicon/mu/tree/a5c9dcd1a57a61df680bd96b765e914d1770a2ba/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm) and the corresponding 128 MiB one-boot variant. Use a dedicated Win95 build. This overrides the RAM setting for every boot of that particular firmware image.
-
-~~~sh
-csm="$MU/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm"
-python3 -B patches/win95/csm_ram.py "$csm/AuroraCsmUefiHost.c" "$OUT/host-768.c"
-# In the disposable Win95 build tree only
-cp "$OUT/host-768.c" "$csm/AuroraCsmUefiHost.c"
-# Only on the J516c one-boot branch with the thermal timer described below
-git -C "$MU" apply --check "$PWD/patches/win95/thermal-poll.patch"
-git -C "$MU" apply "$PWD/patches/win95/thermal-poll.patch"
-(cd "$MU" && Tools/mu-build j516c --with csm --without storage --with wireless)
-~~~
+Use the [pinned desktop workflow](../win9x/README.md) with `--guest win95`. Its builder runs `csm_ram.py` on the disposable firmware copy and includes Mu’s input polling and power services. Keep a separate build directory for every guest.
 
 The CSM requests 768 MiB, then tries 512, 448, 256 and 128 MiB in descending order if allocation fails. Check the boot log for the actual allocation and the guest report for usable RAM. No Windows kernel binary or XMS driver is patched. The disk tool sets MaxFileCache to 32768 KiB in the vcache section of SYSTEM.INI. It rejects preexisting conflicting memory settings. Paging stays enabled under the seed's normal policy. Only the diagnostic memory disk disables it.
 
-The [input timing change](thermal-poll.patch) targets the temporary J516c firmware with PollLegacyPower and the EFI thermal timer. Skip both git commands if the timer is absent or if [Mu #119](https://github.com/aurora-silicon/mu/pull/119) is already applied. On the bring-up branch, check for source drift if the patch does not apply. A successful wait now starts a fresh 4 ms input interval. Previously an overdue timer could trigger another wait almost immediately and the guest could fall behind on PS/2 interrupts. This keeps the temperature thresholds and requested delays intact. It changes the duty cycle, so monitor temperature and fan speed during hardware checks.
+After [Mu #119](https://github.com/aurora-silicon/mu/pull/119), a successful wait starts a fresh 4 ms input interval. Previously an overdue timer could trigger another wait almost immediately and the guest could fall behind on PS/2 interrupts. This keeps the temperature thresholds and requested delays intact. It changes the duty cycle, so monitor temperature and fan speed during hardware checks.
 
 This patch alone does not provide the guest disk transport, PCnet adapter or Broadcom radio firmware. Those must come from the matching J516c bring-up build. Check that the boot manifest excludes internal storage before using it. Restore the original firmware build and original seed to roll back.
 

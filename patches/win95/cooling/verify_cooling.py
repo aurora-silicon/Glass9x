@@ -31,7 +31,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-PATCHER = HERE / "patch_cooling.py"
+PATCHER: Path
 
 # Exact regex from unified-windows/Glass9x/tools/win9x/lab/restart_power.py
 RESTART_POWER_SAMPLE_RE = re.compile(
@@ -939,7 +939,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="write verifiable JSON E2E report to this path",
     )
+    parser.add_argument("--source", type=Path, required=True, help="verified Mu Win9x export")
     args = parser.parse_args(argv)
+    global PATCHER
+    sys.path.insert(0, str(HERE.parents[1] / "win9x"))
+    from volatile import TOOLS, verify
+    source = args.source.resolve()
+    verify(source, json.loads((source / "source.json").read_bytes())["guest"])
+    PATCHER = source / TOOLS / "patch_cooling.py"
 
     for src in args.sources:
         if not src.is_file():

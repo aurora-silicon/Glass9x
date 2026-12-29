@@ -1,6 +1,6 @@
 # J516c temporary desktop build
 
-The shared build starts from public [Mu b74d4ae8](https://github.com/aurora-silicon/mu/commit/b74d4ae8663e7285572f005f0f6b9e4f8d8c3594).
+The shared build starts from public [Mu f7f88f02](https://github.com/aurora-silicon/mu/commit/f7f88f02b73211e4451894990981be99b3d84dab).
 Use a disposable checkout at that commit, including its submodules and
 build prerequisites. Never install this image to flash or copy this boot
 manager into a general-purpose firmware build. It selects the temporary CSM
@@ -8,11 +8,12 @@ path with Secure Boot disabled. The J516c hardware profile must disable
 all five ANS storage flags. The operating system runs on a RAM copy.
 
 The [exporter](volatile.py) reads committed objects with `git archive`,
-applies [the lab changes](volatile.patch), rebuilds both ROM arrays with
-NASM and records file digests in `source.json`. These changes include
-VM86 stack handling, interrupts, display and input, a bounded disk
-transport, guest restart and SMC sampling. A modified working tree is
-unnecessary. The [desktop builder](desktop.py) checks the export and
+runs [Mu’s desktop exporter](https://github.com/aurora-silicon/mu/blob/f7f88f02b73211e4451894990981be99b3d84dab/Tools/LegacyCsm/export.py) and verifies both ROMs with NASM.
+The pinned SHA-256 of `source.json` authenticates the selected guest and all
+exported sources and tools. Recreate the export if any file changes.
+Mu supplies the common VM86 and IDE fixes. The explicit Win9x profile adds
+virtual VGA access for the protected-mode display driver. Only 98 SE and Me
+use the 1008 MiB disk profile. Only Me needs the enlarged EBDA. The [desktop builder](desktop.py) checks the export and
 composes the shared radio, graphics, cooling, RAM and panel overlays.
 Use Python 3.12+, NASM, LLVM and the prerequisites in the [AGX build
 guide](../../drivers/graphics/agx/firmware/README.md) and [radio
@@ -32,15 +33,15 @@ on successive runs. Pair each build with its own radio payload.
 set -eu
 umask 077
 export CLANG=clang LLVM_AR=llvm-ar LLVM_LIB=llvm-lib
-python3 -B patches/win9x/volatile.py "$MU" "$PRIVATE/base"
+guest=win95  # win98 for 98 SE, winme for Me
+python3 -B patches/win9x/volatile.py "$MU" "$PRIVATE/base" --guest "$guest"
 AGX=drivers/graphics/agx
 python3 -B "$AGX/verify_e2e.py" "$GLASS" "$PRIVATE/engine"
 python3 -B drivers/graphics/compile_g15c.py "$MESA_NATIVE_TOOLS" "$PRIVATE/g15c"
 python3 -B "$AGX/firmware/build.py" "$GLASS" "$PRIVATE/engine/arm64" \
   "$PRIVATE/g15c" "$PRIVATE/hardware"
 
-guest=win95  # win98 for 98 SE, winme for Me
-test "$(git -C "$FRESH_MU" rev-parse HEAD)" = b74d4ae8663e7285572f005f0f6b9e4f8d8c3594
+test "$(git -C "$FRESH_MU" rev-parse HEAD)" = f7f88f02b73211e4451894990981be99b3d84dab
 test -z "$(git -C "$FRESH_MU" status --porcelain)"
 python3 -B patches/win9x/desktop.py "$PRIVATE/base" "$GLASS" "$RADIO" \
   "$PRIVATE/hardware/gpu.lib" "$PRIVATE/$guest" --guest "$guest" --compare --offline
@@ -51,7 +52,7 @@ cp -R "$PRIVATE/$guest/overlay/." \
 ~~~
 
 Use the [SMC and cooling instructions](../win95/cooling/README.md)
-for the matching Aura side. Check the target, firmware digest, storage
+for Aura `04149b730ff4ec393541b5bcbbbebb3ef9db1e79`. Check the target, firmware digest, storage
 flags, service ABI and a successful close before reusing the proxy.
 Keep the two boot modes separate.
 

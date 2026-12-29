@@ -50,8 +50,7 @@ AuroraCsm exposes the same virtual PC chipset to all four Win9x operating system
    - Check `PNP_ESDI_DMA_ENABLED` before testing writes. Bus Master DMA writes are unverified on AuroraCsm IDE.
    - **Windows Me real-mode DOS removal**: Windows Me does not execute commands from `C:\AUTOEXEC.BAT` or offer F8 real-mode DOS on `C:`. Never stage `G9XIDE.COM` into `AUTOEXEC.BAT` on Me, and never run `G9XIDE.COM` inside a Windows DOS box (`G9XIDE.COM` checks `INT 2Fh AX=1600h` and exits with code 1 if Windows Enhanced Mode is active).
 4. **Firmware prerequisites unchanged**:
-   - The two Mu patches (`drivers/input/auroracsm-mtp-keys.patch` and `drivers/storage/auroracsm-ide-chs-identify.patch`) target Mu base `a5c9dcd1a57a61df680bd96b765e914d1770a2ba` and apply equally to Win95, 98 FE, 98 SE and Me because all boot in `CSM_BOOT_LEGACY_BIOS`.
-   - Keep the thermal-poll queue fix (`patches/win95/thermal-poll.patch`) to avoid 128-byte i8042 queue overflows under pointer bursts.
+   - The [pinned Mu export](../patches/win9x/README.md) includes legacy MTP, IDE geometry and the input poll fix. Keep each edition’s guest selector paired with its own generated ROM.
    - Keep JIT disabled and internal Mac storage disabled in firmware during experimental bring-up.
 
 ---
